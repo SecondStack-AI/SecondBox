@@ -176,8 +176,7 @@ func (store *PostgresControlPlaneStore) grantWorkspaceCapacity(ctx context.Conte
 		return err
 	}
 	if admittedAt != nil {
-		if deadline.After(now) || locked.DesiredState != contracts.SandboxDesiredStateRunning ||
-			locked.Workspace.State != "creating" || (locked.Workspace.Mutation.Kind != "create" && locked.Workspace.Mutation.Kind != "clone") {
+		if deadline.After(now) || locked.Workspace.State != "creating" || (locked.Workspace.Mutation.Kind != "create" && locked.Workspace.Mutation.Kind != "clone") {
 			return nil
 		}
 		if err := expireGrantedWorkspaceCreate(ctx, tx, locked, c.id, now); err != nil {
@@ -271,7 +270,11 @@ func (store *PostgresControlPlaneStore) grantWorkspaceCapacity(ctx context.Conte
 		if store.archiveTransfers == nil {
 			return deferWithReason("runner_capacity")
 		}
-		err = queueArchivedWorkspaceStartRestore(ctx, tx, locked, spec, now)
+		err = queueArchivedWorkspaceStartRestore(ctx, tx, locked, spec, now, &deadline)
+		if errors.Is(err, errWorkspaceRestoreWaitExpired) || errors.Is(err, ports.ErrAuthorizationDenied) {
+			// Re-enter the terminal path with a fresh observation on the next sweep.
+			return nil
+		}
 	} else if locked.Workspace.Mutation.Kind == "clone" {
 		var snapshotID string
 		if err := tx.QueryRow(ctx, `SELECT storage_object_id FROM secondbox.lifecycle_effects WHERE id=$1`,
@@ -372,8 +375,11 @@ func failWorkspaceCapacityIntent(ctx context.Context, tx pgx.Tx, locked rowlock.
 				return err
 			}
 		}
-		if _, err := tx.Exec(ctx, `UPDATE secondbox.sandboxes SET desired_state='stopped',resource_account_key=NULL,
-			next_reconcile_at=NULL,reconcile_owner='',reconcile_claim_expires_at=NULL,revision=revision+1,updated_at=$2
+		if _, err := tx.Exec(ctx, `UPDATE secondbox.sandboxes
+			SET desired_state=CASE WHEN desired_state='deleted' THEN 'deleted' ELSE 'stopped' END,
+			    next_reconcile_at=CASE WHEN desired_state='deleted' THEN next_reconcile_at END,
+			    resource_account_key=NULL,reconcile_owner='',reconcile_claim_expires_at=NULL,
+			    revision=revision+1,updated_at=$2
 			WHERE id=$1`, locked.SandboxID, now); err != nil {
 			return err
 		}

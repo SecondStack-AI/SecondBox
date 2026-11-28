@@ -1225,3 +1225,62 @@ func TestWorkspaceCapacityGrantHonorsNewRequiredResourceAccount(t *testing.T) {
 		t.Fatalf("attributed create did not proceed after earlier refusal: %+v, %v", granted, err)
 	}
 }
+
+func TestDeletingGrantedCreateCannotStarveCapacityExpirations(t *testing.T) {
+	fixture := newTeardownFixture(t)
+	ctx := t.Context()
+	setFixtureProfileInitialState(t, fixture, "running")
+	deadline := time.Now().Add(time.Minute)
+	request := contracts.CreateSandboxRequest{
+		Profile: fixture.profileName, Image: testExecutionImage(), Metadata: map[string]string{},
+		CapacityWaitMilliseconds: 60_000, CapacityWaitNotAfter: &deadline,
+	}
+	first, _, err := fixture.controlPlane.CreateSandboxOperation(ctx, fixture.principal, "delete-granted-create", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.reconcileWorkspaceCapacityQueue(t, 8)
+	command := fixture.pendingLocalWorkspaceCommand(t, first.SandboxID)
+	if _, err := fixture.pool.Exec(ctx, `UPDATE secondbox.runner_commands SET state='delivered',
+		delivery_count=1,target_connection_id=$2 WHERE assignment_id=$1 AND kind='local-workspace'`,
+		command.EffectId, fixture.connectionID); err != nil {
+		t.Fatal(err)
+	}
+	granted, err := fixture.controlPlane.GetSandbox(ctx, fixture.principal, first.SandboxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deletion, err := fixture.controlPlane.DeleteSandbox(ctx, fixture.principal, first.SandboxID, "delete-while-storage-creates", granted.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := fixture.controlPlane.CreateSandboxOperation(ctx, fixture.principal, "expire-beside-pending-delete", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.pool.Exec(ctx, `UPDATE secondbox.operations
+		SET capacity_wait_deadline=clock_timestamp()-CASE WHEN id=$1 THEN interval '2 seconds' ELSE interval '1 second' END
+		WHERE id IN ($1,$2)`, first.ID, second.ID); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		fixture.reconcileWorkspaceCapacityQueue(t, 1)
+	}
+	for _, id := range []string{first.ID, second.ID} {
+		expired, err := fixture.controlPlane.GetOperation(ctx, fixture.principal, id)
+		if err != nil || expired.State != contracts.OperationStateFailed || expired.Error == nil || expired.Error.Code != "capacity_wait_expired" {
+			t.Fatalf("expected bounded expiry for %s: %+v, %v", id, expired, err)
+		}
+	}
+	pending, err := fixture.controlPlane.GetSandbox(ctx, fixture.principal, first.SandboxID)
+	if err != nil || pending.DesiredState != "deleted" || pending.Workspace.State != "creating" {
+		t.Fatalf("expiry discarded deletion or late receipt authority: %+v, %v", pending, err)
+	}
+	fixture.recordLocalWorkspaceSuccess(t, command, command.LogicalCapacityBytes)
+	fixture.runLifecycle(t, first.SandboxID, lifecycle.ActionDelete)
+	fixture.completeWorkspaceDelete(t, first.SandboxID)
+	done, err := fixture.controlPlane.GetOperation(ctx, fixture.principal, deletion.ID)
+	if err != nil || done.State != contracts.OperationStateSucceeded {
+		t.Fatalf("deletion did not complete after the late receipt: %+v, %v", done, err)
+	}
+}

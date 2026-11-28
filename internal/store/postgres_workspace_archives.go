@@ -330,15 +330,27 @@ func (store *PostgresControlPlaneStore) prepareArchivedWorkspaceStart(ctx contex
 	if err := json.Unmarshal(specJSON, &spec); err != nil {
 		return err
 	}
-	if err := queueArchivedWorkspaceStartRestore(ctx, tx, locked, spec, now); err != nil {
+	err = queueArchivedWorkspaceStartRestore(ctx, tx, locked, spec, now, deadline)
+	if errors.Is(err, errWorkspaceRestoreWaitExpired) || errors.Is(err, ports.ErrAuthorizationDenied) {
+		if clockErr := tx.QueryRow(ctx, `SELECT GREATEST(clock_timestamp(), $1::timestamptz)`, now).Scan(&now); clockErr != nil {
+			return clockErr
+		}
+		if errors.Is(err, errWorkspaceRestoreWaitExpired) {
+			return finish("capacity_wait_expired", "workspace restore capacity wait expired before placement")
+		}
+		return finish("authorization_denied", "workspace request authority is no longer active")
+	}
+	if err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
 
+var errWorkspaceRestoreWaitExpired = errors.New("SecondBox Workspace restore capacity wait expired")
+
 // queueArchivedWorkspaceStartRestore locks and reserves a compatible restore
 // target. FIFO callers grant the Operation in this same transaction.
-func queueArchivedWorkspaceStartRestore(ctx context.Context, tx pgx.Tx, locked rowlock.SandboxWorkspace, spec contracts.ProfileRevisionSpec, now time.Time) error {
+func queueArchivedWorkspaceStartRestore(ctx context.Context, tx pgx.Tx, locked rowlock.SandboxWorkspace, spec contracts.ProfileRevisionSpec, now time.Time, deadline *time.Time) error {
 	var key string
 	var descriptorJSON []byte
 	if err := tx.QueryRow(ctx, `SELECT archive_key,archive_descriptor_json FROM secondbox.workspaces WHERE id=$1`, locked.WorkspaceID).Scan(&key, &descriptorJSON); err != nil {
@@ -373,6 +385,17 @@ func queueArchivedWorkspaceStartRestore(ctx context.Context, tx pgx.Tx, locked r
 		requiredEgressContext:    locked.EgressContext,
 	})
 	if err != nil {
+		return err
+	}
+	// Target selection can block on the Runner row. Recheck the bound and
+	// time-based authority before authorizing new storage work.
+	if err := tx.QueryRow(ctx, `SELECT GREATEST(clock_timestamp(), $1::timestamptz)`, now).Scan(&now); err != nil {
+		return err
+	}
+	if deadline != nil && !deadline.After(now) {
+		return errWorkspaceRestoreWaitExpired
+	}
+	if err := rowlock.AuthorizeWorkspaceCapacityActivation(ctx, tx, locked, locked.Workspace.Mutation.OperationID); err != nil {
 		return err
 	}
 	identifier, err := newWorkspaceArchiveID()
