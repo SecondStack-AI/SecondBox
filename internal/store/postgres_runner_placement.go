@@ -326,8 +326,7 @@ func runnerPlacementCompatible(
 		// Firecracker advertises one Workspace ceiling per concurrent Instance.
 		individualDiskLimit /= candidate.allocatable.Instances
 	}
-	diskFits := options.residentWorkspace ||
-		(physicalStorage && individualDiskLimit >= spec.Resources.WorkspaceBytes) ||
+	diskFits := (physicalStorage && individualDiskLimit >= spec.Resources.WorkspaceBytes) ||
 		(!physicalStorage && candidate.allocatable.DiskBytes-reserved.DiskBytes >= spec.Resources.WorkspaceBytes)
 	return candidate.allocatable.VCPUCount-reserved.VCPUCount >= spec.Resources.VCPUCount &&
 		candidate.allocatable.MemoryBytes-reserved.MemoryBytes >= spec.Resources.MemoryBytes &&

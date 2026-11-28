@@ -673,10 +673,11 @@ func TestQueuedResidentStartUsesPinnedProfileAndExistingDisk(t *testing.T) {
 	fixture := newTeardownFixture(t)
 	sandboxID, stopped := createStoppedFixtureSandbox(t, fixture, "queue-resident")
 	ctx := t.Context()
-	// The existing Workspace already occupies the Runner's full logical disk capacity.
+	// The physical disk ceiling advertised per Instance is too small for this Workspace.
 	if _, err := fixture.pool.Exec(ctx, `UPDATE secondbox.runners
-		SET capacity_json=jsonb_set(capacity_json,'{DiskBytes}',to_jsonb($2::bigint))
-		WHERE id=$1`, fixture.runnerID, stopped.Resources.WorkspaceBytes); err != nil {
+		SET capacity_json=jsonb_set(capacity_json,'{DiskBytes}',to_jsonb($2::bigint)),
+		    capabilities_json=capabilities_json || jsonb_build_array($3::text)
+		WHERE id=$1`, fixture.runnerID, stopped.Resources.WorkspaceBytes, contracts.RunnerCapabilityPhysicalStorageAdmission); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(time.Minute)
@@ -691,6 +692,19 @@ func TestQueuedResidentStartUsesPinnedProfileAndExistingDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixture.deferOtherSandboxes(t, sandboxID)
+	if _, _, err := fixture.reconciler.RunOnce(ctx, time.Now(), ports.LifecycleWakeTriggerNotify); err != nil {
+		t.Fatal(err)
+	}
+	waiting, err := fixture.controlPlane.GetOperation(ctx, fixture.principal, start.ID)
+	if err != nil || waiting.WorkspaceCapacityQueue == nil || waiting.WorkspaceCapacityQueue.Reason != "runner_capacity" {
+		t.Fatalf("resident start did not honor the per-Instance disk ceiling: %+v, %v", waiting, err)
+	}
+	// Legacy logical accounting already reserves all disk for this Workspace.
+	if _, err := fixture.pool.Exec(ctx, `UPDATE secondbox.runners
+		SET capabilities_json=capabilities_json - $2::text WHERE id=$1`,
+		fixture.runnerID, contracts.RunnerCapabilityPhysicalStorageAdmission); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := fixture.reconciler.RunOnce(ctx, time.Now(), ports.LifecycleWakeTriggerNotify); err != nil {
 		t.Fatal(err)
 	}
@@ -727,6 +741,35 @@ func TestQueuedSnapshotCloneWaitsForItsHomeRunner(t *testing.T) {
 		Metadata:                 map[string]string{},
 		CapacityWaitMilliseconds: 60_000, CapacityWaitNotAfter: &deadline,
 	}
+	if _, err := fixture.pool.Exec(ctx, `UPDATE secondbox.runners SET pool_name='other-pool' WHERE id=$1`, fixture.runnerID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fixture.controlPlane.CreateSandboxOperation(ctx, fixture.principal, "queue-cross-pool-clone", request); !errors.Is(err, ports.ErrSnapshotUnavailable) {
+		t.Fatalf("cross-pool clone returned %v, want a synchronous Snapshot refusal", err)
+	}
+	if _, err := fixture.pool.Exec(ctx, `UPDATE secondbox.runners SET pool_name=$2 WHERE id=$1`, fixture.runnerID, fixture.poolName); err != nil {
+		t.Fatal(err)
+	}
+	expiring, created, err := fixture.controlPlane.CreateSandboxOperation(ctx, fixture.principal, "queue-clone-expiring", request)
+	if err != nil || !created {
+		t.Fatalf("enqueue expiring clone created=%t: %v", created, err)
+	}
+	if _, err := fixture.pool.Exec(ctx, `UPDATE secondbox.operations
+		SET capacity_wait_deadline=clock_timestamp()-interval '1 second' WHERE id=$1`, expiring.ID); err != nil {
+		t.Fatal(err)
+	}
+	fixture.deferOtherSandboxes(t, expiring.SandboxID)
+	if _, _, err := fixture.reconciler.RunOnce(ctx, time.Now(), ports.LifecycleWakeTriggerNotify); err != nil {
+		t.Fatal(err)
+	}
+	expired, err := fixture.controlPlane.GetOperation(ctx, fixture.principal, expiring.ID)
+	if err != nil || expired.State != contracts.OperationStateFailed || expired.Error == nil || expired.Error.Code != "capacity_wait_expired" {
+		t.Fatalf("expired clone Operation: %+v, %v", expired, err)
+	}
+	failed, err := fixture.controlPlane.GetSandbox(ctx, fixture.principal, expiring.SandboxID)
+	if err != nil || failed.State != contracts.SandboxStateFailed || failed.Workspace.State != "failed" {
+		t.Fatalf("expired unhomed clone Sandbox: %+v, %v", failed, err)
+	}
 	clone, created, err := fixture.controlPlane.CreateSandboxOperation(ctx, fixture.principal, "queue-snapshot-clone", request)
 	if err != nil || !created {
 		t.Fatalf("enqueue clone created=%t: %v", created, err)
@@ -736,7 +779,7 @@ func TestQueuedSnapshotCloneWaitsForItsHomeRunner(t *testing.T) {
 		t.Fatal(err)
 	}
 	waiting, err := fixture.controlPlane.GetOperation(ctx, fixture.principal, clone.ID)
-	if err != nil || waiting.WorkspaceCapacityQueue == nil || waiting.WorkspaceCapacityQueue.Reason != "runner_capacity" {
+	if err != nil || waiting.WorkspaceCapacityQueue == nil || waiting.WorkspaceCapacityQueue.Reason != "runner_capacity" || waiting.WorkspaceCapacityQueue.Ahead != 0 {
 		t.Fatalf("clone did not wait for its home Runner: %+v, %v", waiting, err)
 	}
 	setFixtureRunnerState(t, fixture, "ready")

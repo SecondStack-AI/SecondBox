@@ -1482,24 +1482,29 @@ func lockSnapshotCloneHome(
 ) (string, error) {
 	var (
 		homeRunnerID  string
+		homePool      string
 		snapshotState string
 		snapshotSize  int64
 		retainUntil   *time.Time
 	)
 	if err := tx.QueryRow(ctx, `
-		SELECT snapshot.home_runner_id,snapshot.size_bytes,snapshot.state,snapshot.retain_until
+		SELECT snapshot.home_runner_id,COALESCE(runner.pool_name,''),snapshot.size_bytes,snapshot.state,snapshot.retain_until
 		FROM secondbox.snapshots AS snapshot
+		LEFT JOIN secondbox.runners AS runner ON runner.id=snapshot.home_runner_id
 		WHERE snapshot.id=$1 AND snapshot.tenant_ref=$2 AND snapshot.subject_ref=$3
 		FOR UPDATE OF snapshot`,
 		snapshotID, principal.TenantRef, principal.SubjectRef,
 	).Scan(
-		&homeRunnerID, &snapshotSize, &snapshotState, &retainUntil,
+		&homeRunnerID, &homePool, &snapshotSize, &snapshotState, &retainUntil,
 	); err != nil {
 		return "", mapNotFound(err, ports.ErrSnapshotNotFound)
 	}
 	if homeRunnerID == "" || snapshotState != "ready" || retainUntil != nil && !retainUntil.After(now.UTC()) ||
 		snapshotSize != spec.Resources.WorkspaceBytes {
 		return "", ports.ErrSnapshotUnavailable
+	}
+	if homePool != spec.Pool {
+		return "", fmt.Errorf("%w: Snapshot home Runner is outside the target Profile's Runner pool", ports.ErrSnapshotUnavailable)
 	}
 	return homeRunnerID, nil
 }
