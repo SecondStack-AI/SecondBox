@@ -50,7 +50,7 @@ func (store *PostgresControlPlaneStore) ReadRunnerFleet(ctx context.Context, poo
  JOIN secondbox.workspaces w ON w.id=s.workspace_id
  WHERE p.spec_json->>'pool'=$1 AND s.current_instance_id=''
  AND (s.desired_state='running' OR (s.desired_state='stopped' AND s.state='creating'
-   AND w.state='creating' AND w.home_runner_id='' AND w.mutation_kind='create' AND w.mutation_state='queued'))
+   AND w.state='creating' AND w.home_runner_id='' AND w.mutation_kind IN ('create','clone') AND w.mutation_state='queued'))
  AND s.state IN ('creating','stopped','starting','failed') AND s.lifecycle_failure_class=''
  AND w.state IN ('creating','ready','archived','restoring')
  AND EXISTS(SELECT 1 FROM secondbox.operations o WHERE o.sandbox_id=s.id

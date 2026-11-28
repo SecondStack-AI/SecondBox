@@ -35,30 +35,27 @@ func TestWorkspaceCapacityPositionFollowsEnqueueAcrossSubjects(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.GetOperation(ctx, "tenant", "subject-b", "older"); !errors.Is(err, ports.ErrSandboxNotFound) {
+	if _, err := getOperationWithQuerier(ctx, tx, "tenant", "subject-b", "id=$3", "older"); !errors.Is(err, ports.ErrSandboxNotFound) {
 		t.Fatalf("read of another Subject's operation: %v", err)
 	}
-	operation, err := store.GetOperation(ctx, "tenant", "subject-b", "younger")
+	operation, err := getOperationWithQuerier(ctx, tx, "tenant", "subject-b", "id=$3", "younger")
 	if err != nil || operation.WorkspaceCapacityQueue == nil || operation.WorkspaceCapacityQueue.Ahead != 1 {
 		t.Fatalf("count before grant: %+v (%v)", operation.WorkspaceCapacityQueue, err)
 	}
 	for _, reason := range []string{"runner_capacity", "resource_account_quota"} {
-		if _, err := store.pool.Exec(ctx, `UPDATE secondbox.operations SET admission_wait_reason=$1 WHERE id='younger'`, reason); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE secondbox.operations SET admission_wait_reason=$1 WHERE id='younger'`, reason); err != nil {
 			t.Fatal(err)
 		}
-		updated, err := store.GetOperation(ctx, "tenant", "subject-b", "younger")
+		updated, err := getOperationWithQuerier(ctx, tx, "tenant", "subject-b", "id=$3", "younger")
 		if err != nil || updated.ID != operation.ID || updated.WorkspaceCapacityQueue == nil ||
 			updated.WorkspaceCapacityQueue.Ahead != 1 || updated.WorkspaceCapacityQueue.Reason != reason {
 			t.Fatalf("reason change for %s: %+v (%v)", reason, updated.WorkspaceCapacityQueue, err)
 		}
 	}
-	if _, err := store.pool.Exec(ctx, `UPDATE secondbox.operations SET admitted_at=clock_timestamp() WHERE id='older'`); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE secondbox.operations SET admitted_at=clock_timestamp() WHERE id='older'`); err != nil {
 		t.Fatal(err)
 	}
-	operation, err = store.GetOperation(ctx, "tenant", "subject-b", "younger")
+	operation, err = getOperationWithQuerier(ctx, tx, "tenant", "subject-b", "id=$3", "younger")
 	if err != nil || operation.WorkspaceCapacityQueue == nil || operation.WorkspaceCapacityQueue.Ahead != 0 {
 		t.Fatalf("count after grant: %+v (%v)", operation.WorkspaceCapacityQueue, err)
 	}

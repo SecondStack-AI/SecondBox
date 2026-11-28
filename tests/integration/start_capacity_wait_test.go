@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	runnerv1 "github.com/SecondStack-AI/SecondBox/gen/runner/v1"
 	"github.com/SecondStack-AI/SecondBox/internal/lifecycle"
 	"github.com/SecondStack-AI/SecondBox/internal/ports"
 	"github.com/SecondStack-AI/SecondBox/pkg/contracts"
@@ -645,11 +646,13 @@ func TestStartCapacityNotAfterRejectsDelayedFirstSubmission(t *testing.T) {
 	if err != nil || !replayed || repeated.ID != operation.ID || repeated.CapacityWaitDeadline == nil || !repeated.CapacityWaitDeadline.Equal(notAfter) {
 		t.Fatalf("bounded replay: operation=%+v replayed=%t err=%v", repeated, replayed, err)
 	}
-	request.CapacityWaitMilliseconds++
-	if _, _, err := fixture.controlPlane.StartSandboxOperation(
-		t.Context(), fixture.principal, sandboxID, key, stopped.Revision, request,
-	); !errors.Is(err, ports.ErrIdempotencyConflict) {
-		t.Fatalf("changed bounded request returned %v", err)
+	for _, budget := range []contracts.CapacityWaitBound{request.CapacityWaitMilliseconds + 1, 0} {
+		request.CapacityWaitMilliseconds = budget
+		if _, _, err := fixture.controlPlane.StartSandboxOperation(
+			t.Context(), fixture.principal, sandboxID, key, stopped.Revision, request,
+		); !errors.Is(err, ports.ErrIdempotencyConflict) {
+			t.Fatalf("replay with budget %d returned %v", budget, err)
+		}
 	}
 
 	waiting, err := fixture.controlPlane.GetSandbox(t.Context(), fixture.principal, sandboxID)
@@ -663,5 +666,90 @@ func TestStartCapacityNotAfterRejectsDelayedFirstSubmission(t *testing.T) {
 	cancelled, err := fixture.controlPlane.GetOperation(t.Context(), fixture.principal, operation.ID)
 	if err != nil || cancelled.State != contracts.OperationStateCancelled || cancelled.WorkspaceCapacityQueue != nil {
 		t.Fatalf("cancelled queued start: operation=%+v error=%v", cancelled, err)
+	}
+}
+
+func TestQueuedResidentStartUsesPinnedProfileAndExistingDisk(t *testing.T) {
+	fixture := newTeardownFixture(t)
+	sandboxID, stopped := createStoppedFixtureSandbox(t, fixture, "queue-resident")
+	ctx := t.Context()
+	// The existing Workspace already occupies the Runner's full logical disk capacity.
+	if _, err := fixture.pool.Exec(ctx, `UPDATE secondbox.runners
+		SET capacity_json=jsonb_set(capacity_json,'{DiskBytes}',to_jsonb($2::bigint))
+		WHERE id=$1`, fixture.runnerID, stopped.Resources.WorkspaceBytes); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Minute)
+	start, replayed, err := fixture.controlPlane.StartSandboxOperation(
+		ctx, fixture.principal, sandboxID, "queue-resident-start", stopped.Revision,
+		contracts.StartSandboxRequest{CapacityWaitMilliseconds: 60_000, CapacityWaitNotAfter: &deadline},
+	)
+	if err != nil || replayed {
+		t.Fatalf("enqueue resident start replayed=%t: %v", replayed, err)
+	}
+	if _, err := fixture.pool.Exec(ctx, `UPDATE secondbox.profiles SET state='disabled' WHERE name=$1`, fixture.profileName); err != nil {
+		t.Fatal(err)
+	}
+	fixture.deferOtherSandboxes(t, sandboxID)
+	if _, _, err := fixture.reconciler.RunOnce(ctx, time.Now(), ports.LifecycleWakeTriggerNotify); err != nil {
+		t.Fatal(err)
+	}
+	current, err := fixture.controlPlane.GetSandbox(ctx, fixture.principal, sandboxID)
+	if err != nil || current.DesiredState != contracts.SandboxDesiredStateRunning {
+		t.Fatalf("resident start did not acquire compute: %+v, %v", current, err)
+	}
+	admitted, err := fixture.controlPlane.GetOperation(ctx, fixture.principal, start.ID)
+	if err != nil || admitted.WorkspaceCapacityQueue != nil || admitted.Error != nil {
+		t.Fatalf("resident start remains queued or failed: %+v, %v", admitted, err)
+	}
+}
+
+func TestQueuedSnapshotCloneWaitsForItsHomeRunner(t *testing.T) {
+	fixture := newTeardownFixture(t)
+	sourceID, stopped := createStoppedFixtureSandbox(t, fixture, "queue-snapshot-source")
+	ctx := t.Context()
+	snapshot, _, err := fixture.controlPlane.CreateSandboxSnapshot(
+		ctx, fixture.principal, sourceID, "queue-clone-source", stopped.Revision,
+		contracts.CreateSnapshotRequest{Name: "fifo-clone-source", Metadata: map[string]string{}},
+	)
+	if err != nil || snapshot.Snapshot == nil {
+		t.Fatalf("create source Snapshot: %+v, %v", snapshot, err)
+	}
+	if _, err := fixture.pool.Exec(ctx, `UPDATE secondbox.snapshots SET state='ready' WHERE id=$1`, snapshot.Snapshot.ID); err != nil {
+		t.Fatal(err)
+	}
+	setFixtureProfileInitialState(t, fixture, "running")
+	seedFixtureHomeRunner(t, fixture.poolName, fixture.runnerID+"-alternate")
+	setFixtureRunnerState(t, fixture, "offline")
+	deadline := time.Now().Add(time.Minute)
+	request := contracts.CreateSandboxRequest{
+		Profile: fixture.profileName, SourceSnapshotID: snapshot.Snapshot.ID, Image: testExecutionImage(),
+		Metadata:                 map[string]string{},
+		CapacityWaitMilliseconds: 60_000, CapacityWaitNotAfter: &deadline,
+	}
+	clone, created, err := fixture.controlPlane.CreateSandboxOperation(ctx, fixture.principal, "queue-snapshot-clone", request)
+	if err != nil || !created {
+		t.Fatalf("enqueue clone created=%t: %v", created, err)
+	}
+	fixture.deferOtherSandboxes(t, clone.SandboxID)
+	if _, _, err := fixture.reconciler.RunOnce(ctx, time.Now(), ports.LifecycleWakeTriggerNotify); err != nil {
+		t.Fatal(err)
+	}
+	waiting, err := fixture.controlPlane.GetOperation(ctx, fixture.principal, clone.ID)
+	if err != nil || waiting.WorkspaceCapacityQueue == nil || waiting.WorkspaceCapacityQueue.Reason != "runner_capacity" {
+		t.Fatalf("clone did not wait for its home Runner: %+v, %v", waiting, err)
+	}
+	setFixtureRunnerState(t, fixture, "ready")
+	if _, _, err := fixture.reconciler.RunOnce(ctx, time.Now(), ports.LifecycleWakeTriggerNotify); err != nil {
+		t.Fatal(err)
+	}
+	command := fixture.pendingLocalWorkspaceCommand(t, clone.SandboxID)
+	if command.Kind != runnerv1.LocalWorkspaceCommandKind_LOCAL_WORKSPACE_COMMAND_KIND_CLONE_FROM_SNAPSHOT ||
+		command.SnapshotId != snapshot.Snapshot.ID || command.Correlation.GetRunnerId() != fixture.runnerID {
+		t.Fatalf("clone command did not target the Snapshot's home Runner: %+v", command)
+	}
+	admitted, err := fixture.controlPlane.GetOperation(ctx, fixture.principal, clone.ID)
+	if err != nil || admitted.WorkspaceCapacityQueue != nil || admitted.Error != nil {
+		t.Fatalf("clone remains queued or failed: %+v, %v", admitted, err)
 	}
 }

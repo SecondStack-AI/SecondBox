@@ -174,7 +174,7 @@ func (store *PostgresControlPlaneStore) grantWorkspaceCapacity(ctx context.Conte
 	if err := json.Unmarshal(specJSON, &spec); err != nil {
 		return err
 	}
-	if profileState != contracts.ProfileStateEnabled || spec.Pool != c.pool ||
+	if (kind == "create" && profileState != contracts.ProfileStateEnabled) || spec.Pool != c.pool ||
 		(locked.EgressContext != nil && (egress == nil || *egress != *locked.EgressContext)) {
 		return finish("authorization_denied", "workspace Profile or egress context is no longer allowed")
 	}
@@ -226,10 +226,25 @@ func (store *PostgresControlPlaneStore) grantWorkspaceCapacity(ctx context.Conte
 		tenantDataPlaneQuotaWouldExceed(tenantQuota, tenantUsage, delta) {
 		return deferWithReason("shared_quota")
 	}
-	home, err := selectRunnerForPlacement(ctx, tx, sandboxPlacementSpec(spec, locked.Resources), runnerPlacementOptions{
-		exactRunnerID: locked.Workspace.HomeRunnerID, unavailable: ports.ErrHomeRunnerUnavailable,
-		errorPrefix: "SecondBox workspace queue Runner", requiredEgressContext: locked.EgressContext,
-	})
+	placement := sandboxPlacementSpec(spec, locked.Resources)
+	var home string
+	if locked.Workspace.Mutation.Kind == "clone" {
+		var snapshotID string
+		if err := tx.QueryRow(ctx, `SELECT storage_object_id FROM secondbox.lifecycle_effects WHERE id=$1`,
+			locked.Workspace.Mutation.EffectID).Scan(&snapshotID); err != nil {
+			return err
+		}
+		home, err = selectSnapshotCloneHomeRunner(ctx, tx, principal, snapshotID, placement, locked.EgressContext, now)
+		if errors.Is(err, ports.ErrSnapshotNotFound) || errors.Is(err, ports.ErrSnapshotUnavailable) {
+			return finish("snapshot_unavailable", "source Snapshot is no longer available to clone")
+		}
+	} else {
+		home, err = selectRunnerForPlacement(ctx, tx, placement, runnerPlacementOptions{
+			exactRunnerID: locked.Workspace.HomeRunnerID, residentWorkspace: kind == "start",
+			unavailable: ports.ErrHomeRunnerUnavailable, errorPrefix: "SecondBox workspace queue Runner",
+			requiredEgressContext: locked.EgressContext,
+		})
+	}
 	if errors.Is(err, ports.ErrHomeRunnerUnavailable) || errors.Is(err, ports.ErrEgressContextUnavailable) {
 		return deferWithReason("runner_capacity")
 	}

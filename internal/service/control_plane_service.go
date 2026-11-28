@@ -454,7 +454,7 @@ func (service *ControlPlaneService) createSandboxOperation(
 	}
 	requestHash, err := requestHashWithWait(hashWait)
 	legacyCapacityWaitHash := requestHashWithWait
-	if hashWait != 0 {
+	if request.CapacityWaitNotAfter != nil {
 		legacyCapacityWaitHash = nil
 	}
 	if err != nil {
@@ -880,7 +880,7 @@ func (service *ControlPlaneService) setSandboxDesiredState(
 	}
 	requestHash, err := requestHashWithWait(hashWait)
 	legacyCapacityWaitHash := requestHashWithWait
-	if hashWait != 0 {
+	if capacityWaitNotAfter != nil {
 		legacyCapacityWaitHash = nil
 	}
 	if err != nil {

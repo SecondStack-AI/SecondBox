@@ -284,7 +284,7 @@ func (store *PostgresControlPlaneStore) deleteSnapshot(
 		SELECT EXISTS (
 			SELECT 1 FROM secondbox.lifecycle_effects
 			WHERE storage_object_id=$1 AND kind='local_workspace_clone'
-			  AND state NOT IN ('succeeded','runner_failed','cancelled')
+			  AND state NOT IN ('succeeded','failed','runner_failed','cancelled')
 		)`,
 		input.SnapshotID,
 	).Scan(&cloneReference); err != nil {

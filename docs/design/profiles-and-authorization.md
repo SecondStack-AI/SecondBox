@@ -24,9 +24,10 @@ placed holds none. A running workspace keeps its account across shared use,
 recovery and idempotent replay. After release, a fresh admission can supply
 another account. A held unattributed Instance must stop and release before a
 Profile requiring attribution accepts another start. The account key belongs to
-the operation's idempotency identity. An accepted operation retains its original capacity-wait deadline if the
-caller retries with a new remaining wait. Refreshed limits apply only to
-fresh admission after a definitive refusal. A replay of an accepted request returns its original operation.
+the operation's idempotency identity. An accepted Operation retains its
+original capacity-wait deadline on replay. Absolute-deadline requests keep
+both wait fields unchanged. Duration-only requests can supply a new remaining
+wait. Refreshed limits apply only to fresh admission after a definitive refusal.
 
 A resource account refusal returns HTTP 429 with code
 `resource_account_quota_exceeded`, `retryable: false` and a

@@ -18,6 +18,7 @@ type runnerPlacementOptions struct {
 	excludedRunnerID         string
 	excludedRunnerIDs        []string
 	requireWorkspaceTransfer bool
+	residentWorkspace        bool
 	unavailable              error
 	errorPrefix              string
 	requiredEgressContext    *string
@@ -195,7 +196,7 @@ func lockRunnerPlacementCandidate(
 		return "", false, false, fmt.Errorf("%s candidate lock failed: %w", options.errorPrefix, err)
 	}
 	var durableReserved runnerCapacity
-	if !contains(candidate.capabilities, contracts.RunnerCapabilityPhysicalStorageAdmission) {
+	if !options.residentWorkspace && !contains(candidate.capabilities, contracts.RunnerCapabilityPhysicalStorageAdmission) {
 		durableReserved, err = durableHomeReservation(ctx, tx, candidate.id)
 		if err != nil {
 			return "", true, false, fmt.Errorf("%s durable reservation failed: %w", options.errorPrefix, err)
@@ -325,10 +326,12 @@ func runnerPlacementCompatible(
 		// Firecracker advertises one Workspace ceiling per concurrent Instance.
 		individualDiskLimit /= candidate.allocatable.Instances
 	}
+	diskFits := options.residentWorkspace ||
+		(physicalStorage && individualDiskLimit >= spec.Resources.WorkspaceBytes) ||
+		(!physicalStorage && candidate.allocatable.DiskBytes-reserved.DiskBytes >= spec.Resources.WorkspaceBytes)
 	return candidate.allocatable.VCPUCount-reserved.VCPUCount >= spec.Resources.VCPUCount &&
 		candidate.allocatable.MemoryBytes-reserved.MemoryBytes >= spec.Resources.MemoryBytes &&
-		((physicalStorage && individualDiskLimit >= spec.Resources.WorkspaceBytes) ||
-			(!physicalStorage && candidate.allocatable.DiskBytes-reserved.DiskBytes >= spec.Resources.WorkspaceBytes)) &&
+		diskFits &&
 		candidate.allocatable.Instances-reserved.Instances >= 1 &&
 		candidate.allocatable.Operations-reserved.Operations >= spec.Resources.ConcurrentOperations
 }
@@ -451,7 +454,7 @@ func runnerHomeComputeReservations(ctx context.Context, tx pgx.Tx, runnerID, bef
  LEFT JOIN secondbox.operations requested_operation ON requested_operation.id=$2
  WHERE s.desired_state='running' AND s.current_instance_id=''
  AND s.state IN ('creating','stopped','starting','failed') AND COALESCE(s.lifecycle_failure_class,'')=''
- AND w.mutation_kind IN ('create','start','archive_restore') AND w.mutation_state='queued'
+ AND w.mutation_kind IN ('create','clone','start','archive_restore') AND w.mutation_state='queued'
  AND ($2='' OR w.mutation_kind<>'start' OR
   (pending_operation.created_at,pending_operation.id)<(requested_operation.created_at,requested_operation.id))
  AND (w.home_runner_id=$1 OR EXISTS(SELECT 1 FROM secondbox.workspace_archives archive

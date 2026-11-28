@@ -138,7 +138,8 @@ func (store *PostgresControlPlaneStore) SetSandboxDesiredState(
 		}
 	}
 	finishUnhomedCreate := (kind == "stop" || kind == "delete") && locked.Workspace.HomeRunnerID == "" &&
-		((locked.Workspace.State == "creating" && locked.Workspace.Mutation.Kind == "create" && locked.Workspace.Mutation.State == "queued") || (locked.Workspace.State == "failed" && locked.Workspace.Mutation.State == ""))
+		((locked.Workspace.State == "creating" && (locked.Workspace.Mutation.Kind == "create" || locked.Workspace.Mutation.Kind == "clone") && locked.Workspace.Mutation.State == "queued") ||
+			(locked.Workspace.State == "failed" && locked.Workspace.Mutation.State == ""))
 	deleteWaitingForCreate := kind == "delete" &&
 		(locked.Workspace.Mutation.Kind == "create" ||
 			locked.Workspace.Mutation.Kind == "clone") &&

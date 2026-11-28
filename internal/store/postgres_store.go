@@ -401,7 +401,7 @@ func (store *PostgresControlPlaneStore) CreateSandbox(
 		return contracts.Sandbox{}, contracts.Operation{}, false, err
 	}
 	runningCreate := profile.CurrentRevision.Spec.Lifecycle.InitialState == contracts.SandboxDesiredStateRunning
-	queuedCreate := runningCreate && input.CapacityWaitNotAfter != nil && input.SourceSnapshotID == ""
+	queuedCreate := runningCreate && input.CapacityWaitNotAfter != nil
 	pool := profile.CurrentRevision.Spec.Pool
 	if runningCreate && !queuedCreate {
 		if err := requireEmptyWorkspaceCapacityQueue(ctx, tx, pool); err != nil {
@@ -436,16 +436,23 @@ func (store *PostgresControlPlaneStore) CreateSandbox(
 	if err := applySandboxCapacityNotAfter(ctx, tx, &input.Operation, input.CapacityWaitNotAfter); err != nil {
 		return contracts.Sandbox{}, contracts.Operation{}, false, err
 	}
-	waitForInitialCapacity := input.SourceSnapshotID == "" && input.Operation.CapacityWaitDeadline != nil && (store.archiveTransfers != nil || queuedCreate)
+	waitForInitialCapacity := queuedCreate ||
+		(input.SourceSnapshotID == "" && input.Operation.CapacityWaitDeadline != nil && store.archiveTransfers != nil)
 	if err := ensureCompatibleRunnerPool(ctx, tx, profile.CurrentRevision.Spec, waitForInitialCapacity); err != nil {
 		return contracts.Sandbox{}, contracts.Operation{}, false, err
 	}
 	homeRunnerID := ""
-	if queuedCreate {
-		// Grant binds a home and accounts for compute in the same transaction.
-	} else if input.SourceSnapshotID == "" {
+	switch {
+	case queuedCreate:
+		if input.SourceSnapshotID != "" {
+			// The clone effect retains the source Snapshot while no Runner is bound.
+			if _, err := lockSnapshotCloneHome(ctx, tx, input.Principal, input.SourceSnapshotID, placementSpec, input.Sandbox.CreatedAt); err != nil {
+				return contracts.Sandbox{}, contracts.Operation{}, false, err
+			}
+		}
+	case input.SourceSnapshotID == "":
 		homeRunnerID, err = selectInitialHomeRunner(ctx, tx, placementSpec, tenantEgressContext)
-	} else {
+	default:
 		homeRunnerID, err = selectSnapshotCloneHomeRunner(
 			ctx,
 			tx,
@@ -1453,6 +1460,26 @@ func selectSnapshotCloneHomeRunner(
 	egressContext *string,
 	now time.Time,
 ) (string, error) {
+	homeRunnerID, err := lockSnapshotCloneHome(ctx, tx, principal, snapshotID, spec, now)
+	if err != nil {
+		return "", err
+	}
+	return selectRunnerForPlacement(ctx, tx, spec, runnerPlacementOptions{
+		exactRunnerID:         homeRunnerID,
+		unavailable:           ports.ErrHomeRunnerUnavailable,
+		errorPrefix:           "SecondBox Snapshot home Runner",
+		requiredEgressContext: egressContext,
+	})
+}
+
+func lockSnapshotCloneHome(
+	ctx context.Context,
+	tx pgx.Tx,
+	principal contracts.Principal,
+	snapshotID string,
+	spec contracts.ProfileRevisionSpec,
+	now time.Time,
+) (string, error) {
 	var (
 		homeRunnerID  string
 		snapshotState string
@@ -1470,16 +1497,11 @@ func selectSnapshotCloneHomeRunner(
 	); err != nil {
 		return "", mapNotFound(err, ports.ErrSnapshotNotFound)
 	}
-	if snapshotState != "ready" || retainUntil != nil && !retainUntil.After(now.UTC()) ||
+	if homeRunnerID == "" || snapshotState != "ready" || retainUntil != nil && !retainUntil.After(now.UTC()) ||
 		snapshotSize != spec.Resources.WorkspaceBytes {
 		return "", ports.ErrSnapshotUnavailable
 	}
-	return selectRunnerForPlacement(ctx, tx, spec, runnerPlacementOptions{
-		exactRunnerID:         homeRunnerID,
-		unavailable:           ports.ErrHomeRunnerUnavailable,
-		errorPrefix:           "SecondBox Snapshot home Runner",
-		requiredEgressContext: egressContext,
-	})
+	return homeRunnerID, nil
 }
 
 type quotaUsage struct {

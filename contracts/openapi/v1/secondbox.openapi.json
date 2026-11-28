@@ -8039,7 +8039,7 @@
           "capacityWaitNotAfter": {
             "type": "string",
             "format": "date-time",
-            "description": "Absolute deadline for a bounded capacity request. Resending the same request preserves its original deadline."
+            "description": "Absolute deadline for a bounded capacity request. Required together with capacityWaitMilliseconds for FIFO admission of a resident start. Replays must preserve both wait fields."
           },
           "resourceAccount": {
             "$ref": "#/components/schemas/ResourceAccount"
@@ -9145,7 +9145,7 @@
           "capacityWaitNotAfter": {
             "type": "string",
             "format": "date-time",
-            "description": "Absolute deadline for a bounded capacity request. Resending the same request preserves its original deadline."
+            "description": "Absolute deadline for a bounded capacity request. Required together with capacityWaitMilliseconds for FIFO admission when the Profile starts running, including Snapshot clones. Replays must preserve both wait fields."
           },
           "resourceAccount": {
             "$ref": "#/components/schemas/ResourceAccount"
