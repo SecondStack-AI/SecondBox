@@ -176,6 +176,7 @@
     ],
     "optional": [
       "capacityWaitMilliseconds",
+      "capacityWaitNotAfter",
       "image",
       "resourceAccount",
       "resources",
@@ -610,7 +611,8 @@
       "sandbox",
       "sandboxId",
       "snapshot",
-      "startedAt"
+      "startedAt",
+      "workspaceCapacityQueue"
     ]
   },
   "OperationStageTiming": {
@@ -1101,6 +1103,7 @@
     "required": [],
     "optional": [
       "capacityWaitMilliseconds",
+      "capacityWaitNotAfter",
       "image",
       "resourceAccount"
     ]
@@ -1208,7 +1211,9 @@
       "unattributedActiveInstancesByProfile",
       "usage"
     ],
-    "optional": []
+    "optional": [
+      "workspaceCapacityQueueSupported"
+    ]
   },
   "SubjectPage": {
     "required": [
@@ -1506,6 +1511,15 @@
     "optional": [
       "archivedBytes"
     ]
+  },
+  "WorkspaceCapacityQueuePosition": {
+    "required": [
+      "ahead",
+      "deadlineAt",
+      "observedAt",
+      "reason"
+    ],
+    "optional": []
   },
   "WorkspaceStorageObservation": {
     "required": [

@@ -187,6 +187,7 @@ const DEFAULT_MINIMUM_RENEWAL_DELAY_MILLISECONDS = 1_000;
 export interface PollOptions {
   readonly intervalMilliseconds: number;
   readonly signal?: AbortSignal;
+  readonly onOperation?: (operation: Operation) => void;
 }
 
 export interface PageOptions {
@@ -352,6 +353,8 @@ export class SecondBox {
         pathParameters: { operationId: operationID },
         signal: options.signal,
       });
+      throwIfAborted(options.signal);
+      options.onOperation?.(operation);
       switch (operation.state) {
         case "succeeded":
           return operation;
@@ -576,6 +579,9 @@ export class SecondBox {
         ...(request.capacityWaitMilliseconds === undefined
           ? {}
           : { capacityWaitMilliseconds: request.capacityWaitMilliseconds }),
+        ...(request.capacityWaitNotAfter === undefined
+          ? {}
+          : { capacityWaitNotAfter: request.capacityWaitNotAfter }),
       }),
       signal: request.signal,
     });
@@ -1280,6 +1286,9 @@ export class SandboxHandle implements SandboxFilesystem {
       ...(options.capacityWaitMilliseconds === undefined
         ? {}
         : { capacityWaitMilliseconds: options.capacityWaitMilliseconds }),
+      ...(options.capacityWaitNotAfter === undefined
+        ? {}
+        : { capacityWaitNotAfter: options.capacityWaitNotAfter }),
     };
     return this.lifecycle("startSandbox", options, request);
   }
@@ -1880,6 +1889,7 @@ export interface CreateSandboxOptions {
    * unplaced; the create Operation then fails with `capacity_wait_expired`.
    */
   readonly capacityWaitMilliseconds?: number;
+  readonly capacityWaitNotAfter?: string;
   readonly idempotencyKey?: string;
   readonly signal?: AbortSignal;
 }

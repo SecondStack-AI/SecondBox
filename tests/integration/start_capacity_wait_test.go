@@ -2,8 +2,8 @@ package integration_test
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"net/http"
 	"strconv"
 	"testing"
@@ -12,6 +12,7 @@ import (
 	"github.com/SecondStack-AI/SecondBox/internal/lifecycle"
 	"github.com/SecondStack-AI/SecondBox/internal/ports"
 	"github.com/SecondStack-AI/SecondBox/pkg/contracts"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // TestStartCapacityWaitExpiryReleasesTheWorkspaceWithoutPlacing covers a start
@@ -608,5 +609,59 @@ func TestCapacityWaitHTTPReplayPreservesAdmission(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestStartCapacityNotAfterRejectsDelayedFirstSubmission(t *testing.T) {
+	fixture := newTeardownFixture(t)
+	sandboxID, stopped := createStoppedFixtureSandbox(t, fixture, "capacity-not-after")
+	notAfter := time.Now().UTC().Add(-time.Second)
+	request := contracts.StartSandboxRequest{
+		CapacityWaitMilliseconds: 300000, CapacityWaitNotAfter: &notAfter,
+	}
+	key := "capacity-not-after-start-" + sandboxID
+	_, _, err := fixture.controlPlane.StartSandboxOperation(
+		t.Context(), fixture.principal, sandboxID, key, stopped.Revision, request,
+	)
+	var fieldError *ports.InvalidFieldError
+	if !errors.As(err, &fieldError) || fieldError.Field != "capacityWaitNotAfter" {
+		t.Fatalf("expired first submission returned %v", err)
+	}
+	current, err := fixture.controlPlane.GetSandbox(t.Context(), fixture.principal, sandboxID)
+	if err != nil || current.Revision != stopped.Revision || current.DesiredState != contracts.SandboxDesiredStateStopped {
+		t.Fatalf("expired first submission mutated Sandbox: %+v, err=%v", current, err)
+	}
+
+	notAfter = time.Now().UTC().Add(time.Minute).Truncate(time.Microsecond)
+	operation, replayed, err := fixture.controlPlane.StartSandboxOperation(
+		t.Context(), fixture.principal, sandboxID, key, stopped.Revision, request,
+	)
+	if err != nil || replayed || operation.CapacityWaitDeadline == nil || !operation.CapacityWaitDeadline.Equal(notAfter) {
+		t.Fatalf("bounded first submission: operation=%+v replayed=%t err=%v", operation, replayed, err)
+	}
+	repeated, replayed, err := fixture.controlPlane.StartSandboxOperation(
+		t.Context(), fixture.principal, sandboxID, key, stopped.Revision, request,
+	)
+	if err != nil || !replayed || repeated.ID != operation.ID || repeated.CapacityWaitDeadline == nil || !repeated.CapacityWaitDeadline.Equal(notAfter) {
+		t.Fatalf("bounded replay: operation=%+v replayed=%t err=%v", repeated, replayed, err)
+	}
+	request.CapacityWaitMilliseconds++
+	if _, _, err := fixture.controlPlane.StartSandboxOperation(
+		t.Context(), fixture.principal, sandboxID, key, stopped.Revision, request,
+	); !errors.Is(err, ports.ErrIdempotencyConflict) {
+		t.Fatalf("changed bounded request returned %v", err)
+	}
+
+	waiting, err := fixture.controlPlane.GetSandbox(t.Context(), fixture.principal, sandboxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop, err := fixture.controlPlane.StopSandbox(t.Context(), fixture.principal, sandboxID, key+"-stop", waiting.Revision)
+	if err != nil || stop.State != contracts.OperationStateSucceeded {
+		t.Fatalf("stop of queued start: operation=%+v error=%v", stop, err)
+	}
+	cancelled, err := fixture.controlPlane.GetOperation(t.Context(), fixture.principal, operation.ID)
+	if err != nil || cancelled.State != contracts.OperationStateCancelled || cancelled.WorkspaceCapacityQueue != nil {
+		t.Fatalf("cancelled queued start: operation=%+v error=%v", cancelled, err)
 	}
 }

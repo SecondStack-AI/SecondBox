@@ -574,6 +574,7 @@ type CreateSandboxRequest struct {
 	// CapacityWaitMilliseconds, when positive, bounds how long the start a
 	// running-initial Profile performs after creation may wait unplaced.
 	CapacityWaitMilliseconds CapacityWaitBound `json:"capacityWaitMilliseconds,omitempty"`
+	CapacityWaitNotAfter     *time.Time        `json:"capacityWaitNotAfter,omitempty"`
 }
 
 // SwitchSandboxProfileRequest names the Profile whose current revision a stopped
@@ -914,16 +915,25 @@ type TouchResult struct {
 }
 
 // Operation is durable asynchronous mutation evidence.
+// WorkspaceCapacityQueuePosition is an observation of an ungranted activation.
+type WorkspaceCapacityQueuePosition struct {
+	Ahead      int64     `json:"ahead"`
+	Reason     string    `json:"reason"`
+	DeadlineAt time.Time `json:"deadlineAt"`
+	ObservedAt time.Time `json:"observedAt"`
+}
+
 type Operation struct {
-	ImagePreparation *ImagePreparation `json:"imagePreparation,omitempty"`
-	ID               string            `json:"id"`
-	TenantRef        string            `json:"-"`
-	SubjectRef       string            `json:"-"`
-	SandboxID        string            `json:"sandboxId,omitempty"`
-	Kind             string            `json:"kind"`
-	State            string            `json:"state"`
-	RequestID        string            `json:"requestId"`
-	RequestMetadata  map[string]string `json:"-"`
+	WorkspaceCapacityQueue *WorkspaceCapacityQueuePosition `json:"workspaceCapacityQueue,omitempty"`
+	ImagePreparation       *ImagePreparation               `json:"imagePreparation,omitempty"`
+	ID                     string                          `json:"id"`
+	TenantRef              string                          `json:"-"`
+	SubjectRef             string                          `json:"-"`
+	SandboxID              string                          `json:"sandboxId,omitempty"`
+	Kind                   string                          `json:"kind"`
+	State                  string                          `json:"state"`
+	RequestID              string                          `json:"requestId"`
+	RequestMetadata        map[string]string               `json:"-"`
 	// CapacityWaitDeadline is when a still-unplaced start fails with
 	// capacity_wait_expired. It is internal admission state.
 	CapacityWaitDeadline *time.Time `json:"-"`

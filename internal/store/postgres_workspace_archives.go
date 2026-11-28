@@ -16,6 +16,7 @@ import (
 	"github.com/SecondStack-AI/SecondBox/internal/store/rowlock"
 	"github.com/SecondStack-AI/SecondBox/internal/workspacearchive"
 	"github.com/SecondStack-AI/SecondBox/pkg/contracts"
+	"github.com/jackc/pgx/v5"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -376,7 +377,9 @@ func newWorkspaceArchiveID() (string, error) {
 }
 
 func (store *PostgresControlPlaneStore) prepareUnhomedWorkspaceCreates(ctx context.Context, now time.Time) error {
-	rows, err := store.pool.Query(ctx, `SELECT sandbox.id FROM secondbox.sandboxes sandbox JOIN secondbox.workspaces workspace ON workspace.id=sandbox.workspace_id WHERE workspace.home_runner_id='' AND workspace.state='creating' AND workspace.mutation_kind='create' AND workspace.mutation_state='queued' ORDER BY sandbox.id LIMIT 32`)
+	rows, err := store.pool.Query(ctx, `SELECT sandbox.id FROM secondbox.sandboxes sandbox JOIN secondbox.workspaces workspace ON workspace.id=sandbox.workspace_id WHERE workspace.home_runner_id='' AND workspace.state='creating' AND workspace.mutation_kind='create' AND workspace.mutation_state='queued'
+ AND NOT EXISTS (SELECT 1 FROM secondbox.operations o WHERE o.id=workspace.mutation_operation_id AND o.admission_sequence IS NOT NULL)
+ ORDER BY sandbox.id LIMIT 32`)
 	if err != nil {
 		return err
 	}
@@ -447,6 +450,13 @@ func (store *PostgresControlPlaneStore) placeUnhomedWorkspaceCreate(ctx context.
 	if err != nil {
 		return err
 	}
+	if err := bindUnhomedWorkspaceCreate(ctx, tx, locked, home, now); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func bindUnhomedWorkspaceCreate(ctx context.Context, tx pgx.Tx, locked rowlock.SandboxWorkspace, home string, now time.Time) error {
 	var commandID string
 	var payload []byte
 	if err := tx.QueryRow(ctx, `SELECT id,payload FROM secondbox.runner_commands WHERE assignment_id=$1 AND runner_id='' AND kind='local-workspace' FOR UPDATE`, locked.Workspace.Mutation.EffectID).Scan(&commandID, &payload); err != nil {
@@ -461,7 +471,7 @@ func (store *PostgresControlPlaneStore) placeUnhomedWorkspaceCreate(ctx context.
 		return errors.New("SecondBox unhomed Workspace create command is invalid")
 	}
 	command.Correlation.RunnerId = home
-	payload, err = proto.Marshal(envelope)
+	payload, err := proto.Marshal(envelope)
 	if err != nil {
 		return err
 	}
@@ -474,7 +484,7 @@ func (store *PostgresControlPlaneStore) placeUnhomedWorkspaceCreate(ctx context.
 	if _, err := tx.Exec(ctx, `UPDATE secondbox.runner_commands SET runner_id=$2,payload=$3,updated_at=$4 WHERE id=$1`, commandID, home, payload, now); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 func (store *PostgresControlPlaneStore) archiveIdleWorkspaces(ctx context.Context, now time.Time, profiles map[string]int64) error {

@@ -400,9 +400,17 @@ func (store *PostgresControlPlaneStore) CreateSandbox(
 	if err != nil {
 		return contracts.Sandbox{}, contracts.Operation{}, false, err
 	}
+	runningCreate := profile.CurrentRevision.Spec.Lifecycle.InitialState == contracts.SandboxDesiredStateRunning
+	queuedCreate := runningCreate && input.CapacityWaitNotAfter != nil && input.SourceSnapshotID == ""
+	pool := profile.CurrentRevision.Spec.Pool
+	if runningCreate && !queuedCreate {
+		if err := requireEmptyWorkspaceCapacityQueue(ctx, tx, pool); err != nil {
+			return contracts.Sandbox{}, contracts.Operation{}, false, err
+		}
+	}
 	resourceAccountKey := ""
-	if profile.CurrentRevision.Spec.Lifecycle.InitialState == contracts.SandboxDesiredStateRunning {
-		if err := admitResourceAccount(ctx, tx, input.Principal, profile.CurrentRevision.Spec.RequireResourceAccount, input.ResourceAccount, resolvedResources); err != nil {
+	if runningCreate {
+		if err := admitResourceAccount(ctx, tx, input.Principal, profile.CurrentRevision.Spec.RequireResourceAccount, input.ResourceAccount, resolvedResources); err != nil && !(queuedCreate && workspaceAccountContention(err)) {
 			return contracts.Sandbox{}, contracts.Operation{}, false, err
 		}
 		resourceAccountKey = input.ResourceAccount.AccountKey()
@@ -425,12 +433,17 @@ func (store *PostgresControlPlaneStore) CreateSandbox(
 	} else {
 		tenantEgressContext = nil
 	}
-	waitForInitialCapacity := input.SourceSnapshotID == "" && input.Operation.CapacityWaitDeadline != nil && store.archiveTransfers != nil
+	if err := applySandboxCapacityNotAfter(ctx, tx, &input.Operation, input.CapacityWaitNotAfter); err != nil {
+		return contracts.Sandbox{}, contracts.Operation{}, false, err
+	}
+	waitForInitialCapacity := input.SourceSnapshotID == "" && input.Operation.CapacityWaitDeadline != nil && (store.archiveTransfers != nil || queuedCreate)
 	if err := ensureCompatibleRunnerPool(ctx, tx, profile.CurrentRevision.Spec, waitForInitialCapacity); err != nil {
 		return contracts.Sandbox{}, contracts.Operation{}, false, err
 	}
 	homeRunnerID := ""
-	if input.SourceSnapshotID == "" {
+	if queuedCreate {
+		// Grant binds a home and accounts for compute in the same transaction.
+	} else if input.SourceSnapshotID == "" {
 		homeRunnerID, err = selectInitialHomeRunner(ctx, tx, placementSpec, tenantEgressContext)
 	} else {
 		homeRunnerID, err = selectSnapshotCloneHomeRunner(
@@ -476,7 +489,9 @@ func (store *PostgresControlPlaneStore) CreateSandbox(
 			!computeQuotaCanFit(subjectQuota, tenantQuota, tenantDelta) {
 			return contracts.Sandbox{}, contracts.Operation{}, false, ports.ErrQuotaExceeded
 		}
-		return contracts.Sandbox{}, contracts.Operation{}, false, ports.ErrComputeQuotaExceeded
+		if !queuedCreate {
+			return contracts.Sandbox{}, contracts.Operation{}, false, ports.ErrComputeQuotaExceeded
+		}
 	}
 
 	sandbox := input.Sandbox
@@ -497,6 +512,9 @@ func (store *PostgresControlPlaneStore) CreateSandbox(
 			errors.New("SecondBox Workspace create effect identity and fence are required")
 	}
 	sandbox.DesiredState = profile.CurrentRevision.Spec.Lifecycle.InitialState
+	if queuedCreate {
+		sandbox.DesiredState = contracts.SandboxDesiredStateStopped
+	}
 	sandbox.State = contracts.SandboxStateCreating
 	input.Operation.State = contracts.OperationStatePending
 	initialLifecycleIntent := "create_workspace"
@@ -569,6 +587,11 @@ func (store *PostgresControlPlaneStore) CreateSandbox(
 		ctx, tx, sandbox.TenantRef, sandbox.SubjectRef, input.Operation,
 	); err != nil {
 		return contracts.Sandbox{}, contracts.Operation{}, false, err
+	}
+	if queuedCreate {
+		if err := recordWorkspaceCapacityIntent(ctx, tx, pool, input.Operation.ID, input.Principal, input.ResourceAccount); err != nil {
+			return contracts.Sandbox{}, contracts.Operation{}, false, err
+		}
 	}
 	localCommand := &runnerv1.LocalWorkspaceCommand{
 		CommandVersion: 1,
@@ -869,10 +892,22 @@ func getOperationWithQuerier(
 	var errorCode, errorMessage, snapshotID string
 	var retryable bool
 	var requestMetadataJSON []byte
+	var queueAhead *int64
+	var queueReason string
+	var observedAt time.Time
 	err := querier.QueryRow(ctx, `
 		SELECT id,tenant_ref,subject_ref,sandbox_id,snapshot_id,kind,state,request_id,request_metadata_json,error_code,error_message,retryable,
-		       created_at,started_at,completed_at,updated_at,capacity_wait_deadline
-		FROM secondbox.operations `+where+` ORDER BY created_at LIMIT 1`,
+		       created_at,started_at,completed_at,updated_at,capacity_wait_deadline,
+		       CASE WHEN current_operation.admission_sequence IS NOT NULL
+		         AND current_operation.admitted_at IS NULL AND current_operation.state IN ('pending','running')
+		         AND current_operation.capacity_wait_deadline > statement_timestamp()
+		       THEN (SELECT count(*) FROM secondbox.operations AS older
+		         WHERE older.admission_pool=current_operation.admission_pool
+		           AND older.admission_sequence<current_operation.admission_sequence
+		           AND older.admitted_at IS NULL AND older.state IN ('pending','running')
+		           AND older.capacity_wait_deadline>statement_timestamp()) END,
+		       admission_wait_reason,statement_timestamp()
+		FROM secondbox.operations AS current_operation `+where+` ORDER BY created_at LIMIT 1`,
 		tenantRef, subjectRef, identifier,
 	).Scan(
 		&operation.ID, &operation.TenantRef, &operation.SubjectRef,
@@ -880,12 +915,16 @@ func getOperationWithQuerier(
 		&requestMetadataJSON,
 		&errorCode, &errorMessage, &retryable, &operation.CreatedAt, &operation.StartedAt,
 		&operation.CompletedAt, &operation.UpdatedAt, &operation.CapacityWaitDeadline,
+		&queueAhead, &queueReason, &observedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return contracts.Operation{}, ports.ErrSandboxNotFound
 	}
 	if err != nil {
 		return contracts.Operation{}, fmt.Errorf("SecondBox Operation lookup failed: %w", err)
+	}
+	if queueAhead != nil {
+		operation.WorkspaceCapacityQueue = &contracts.WorkspaceCapacityQueuePosition{Ahead: *queueAhead, Reason: queueReason, DeadlineAt: *operation.CapacityWaitDeadline, ObservedAt: observedAt}
 	}
 	if errorCode != "" {
 		operation.Error = &contracts.Problem{

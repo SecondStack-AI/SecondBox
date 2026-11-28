@@ -6,6 +6,7 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"time"
 )
 
 var executionImageReferencePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:-]*/[a-zA-Z0-9][a-zA-Z0-9._/-]*(?::[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}|@sha256:[a-f0-9]{64})$`)
@@ -42,6 +43,7 @@ type StartSandboxRequest struct {
 	// CapacityWaitMilliseconds, when positive, bounds how long the start may
 	// wait unplaced. Zero waits until the home Runner can place it.
 	CapacityWaitMilliseconds CapacityWaitBound `json:"capacityWaitMilliseconds,omitempty"`
+	CapacityWaitNotAfter     *time.Time        `json:"capacityWaitNotAfter,omitempty"`
 }
 
 func (request *StartSandboxRequest) UnmarshalJSON(data []byte) error {
@@ -49,6 +51,7 @@ func (request *StartSandboxRequest) UnmarshalJSON(data []byte) error {
 		ResourceAccount          ResourceAccount `json:"resourceAccount"`
 		Image                    json.RawMessage `json:"image"`
 		CapacityWaitMilliseconds json.RawMessage `json:"capacityWaitMilliseconds"`
+		CapacityWaitNotAfter     *time.Time      `json:"capacityWaitNotAfter"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
@@ -58,6 +61,7 @@ func (request *StartSandboxRequest) UnmarshalJSON(data []byte) error {
 	request.ResourceAccount = body.ResourceAccount.optional()
 	request.Image = ExecutionImage{}
 	request.CapacityWaitMilliseconds = 0
+	request.CapacityWaitNotAfter = body.CapacityWaitNotAfter
 	if len(body.CapacityWaitMilliseconds) != 0 {
 		if err := request.CapacityWaitMilliseconds.UnmarshalJSON(body.CapacityWaitMilliseconds); err != nil {
 			var fieldError *RequestFieldError

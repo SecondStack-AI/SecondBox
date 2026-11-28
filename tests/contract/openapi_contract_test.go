@@ -687,16 +687,17 @@ func TestSandboxCreateRejectsInfrastructureAuthorityOverrides(t *testing.T) {
 	document := loadOpenAPIContract(t)
 	createSchema := componentSchema(t, document, "CreateSandboxRequest")
 	properties := object(t, createSchema["properties"], "CreateSandboxRequest.properties")
-	if len(properties) != 7 ||
+	if len(properties) != 8 ||
 		properties["resourceAccount"] == nil ||
 		properties["capacityWaitMilliseconds"] == nil ||
+		properties["capacityWaitNotAfter"] == nil ||
 		properties["resources"] == nil ||
 		properties["profile"] == nil ||
 		properties["image"] == nil ||
 		properties["metadata"] == nil ||
 		properties["sourceSnapshotId"] == nil {
 		t.Fatalf(
-			"CreateSandboxRequest properties must be profile, image, metadata, sourceSnapshotId, resources, resourceAccount, and capacityWaitMilliseconds, got %v",
+			"CreateSandboxRequest properties must be profile, image, metadata, sourceSnapshotId, resources, resourceAccount, capacityWaitMilliseconds, and capacityWaitNotAfter, got %v",
 			properties,
 		)
 	}

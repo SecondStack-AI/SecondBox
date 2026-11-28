@@ -15,6 +15,10 @@ type ResourceAccountQuotaError struct {
 func (err *ResourceAccountQuotaError) Error() string { return ErrResourceAccountQuotaExceeded.Error() }
 func (err *ResourceAccountQuotaError) Unwrap() error { return ErrResourceAccountQuotaExceeded }
 
+func (err *ResourceAccountQuotaError) CanFitAfterRelease() bool {
+	return err.Refusal.Requested <= err.Refusal.Limit
+}
+
 var ErrResourcesExceedProfile = errors.New("SecondBox requested resources exceed Profile ceiling")
 
 // ResourcesExceedProfileError preserves the resolved request and its immutable ceiling.
