@@ -55,8 +55,10 @@ func (store *PostgresControlPlaneStore) ReadRunnerFleet(ctx context.Context, poo
    AND o.kind IN ('create','start') AND o.state IN ('pending','running')
    AND (o.capacity_wait_deadline IS NULL OR o.capacity_wait_deadline>$2)
    AND (
-     (o.admission_sequence IS NULL AND s.desired_state='running')
-     OR (o.id=w.mutation_operation_id AND o.admitted_at IS NULL
+     (o.admission_sequence IS NULL AND (s.desired_state='running'
+       OR (s.desired_state='stopped' AND s.state='creating'
+         AND w.state='creating' AND w.home_runner_id='' AND w.mutation_kind='create' AND w.mutation_state='queued')))
+     OR (o.id=w.mutation_operation_id AND o.admission_sequence IS NOT NULL AND o.admitted_at IS NULL
        AND o.admission_wait_reason='runner_capacity'
        AND w.home_runner_id='' AND w.mutation_kind IN ('create','start')
        AND NOT EXISTS (
