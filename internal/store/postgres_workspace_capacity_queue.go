@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/SecondStack-AI/SecondBox/internal/imagepreparation"
 	"github.com/SecondStack-AI/SecondBox/internal/ports"
 	"github.com/SecondStack-AI/SecondBox/internal/store/rowlock"
 	"github.com/SecondStack-AI/SecondBox/pkg/contracts"
@@ -70,35 +71,8 @@ type workspaceCapacityCandidate struct {
 }
 
 func (store *PostgresControlPlaneStore) reconcileWorkspaceCapacityQueue(ctx context.Context, limit int) error {
-	// Include expired entries for cleanup even when another entry is the head.
-	rows, err := store.pool.Query(ctx, `WITH waiting AS MATERIALIZED (
-		SELECT id,sandbox_id,tenant_ref,subject_ref,admission_pool,admission_sequence,capacity_wait_deadline
-		FROM secondbox.operations WHERE admission_sequence IS NOT NULL AND admitted_at IS NULL
-		AND state IN ('pending','running')
-	), heads AS (
-		SELECT DISTINCT ON (admission_pool) * FROM waiting
-		WHERE capacity_wait_deadline>statement_timestamp() ORDER BY admission_pool,admission_sequence
-	), expired AS (
-		SELECT * FROM waiting WHERE capacity_wait_deadline<=statement_timestamp()
-		ORDER BY admission_sequence LIMIT $1
-	)
-	SELECT id,sandbox_id,tenant_ref,subject_ref,admission_pool FROM (
-		SELECT * FROM heads UNION ALL SELECT * FROM expired
-	) AS candidates ORDER BY admission_sequence`, limit)
+	candidates, err := store.workspaceCapacityCandidates(ctx, limit)
 	if err != nil {
-		return err
-	}
-	var candidates []workspaceCapacityCandidate
-	for rows.Next() {
-		var candidate workspaceCapacityCandidate
-		if err := rows.Scan(&candidate.id, &candidate.sandboxID, &candidate.tenant, &candidate.subject, &candidate.pool); err != nil {
-			rows.Close()
-			return err
-		}
-		candidates = append(candidates, candidate)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
 		return err
 	}
 	var failures []error
@@ -108,6 +82,59 @@ func (store *PostgresControlPlaneStore) reconcileWorkspaceCapacityQueue(ctx cont
 		}
 	}
 	return errors.Join(failures...)
+}
+
+func (store *PostgresControlPlaneStore) workspaceCapacityCandidates(ctx context.Context, limit int) ([]workspaceCapacityCandidate, error) {
+	// The cursor rotates which pools this worker visits. PostgreSQL still
+	// owns ordering within each pool, and the grant transaction rechecks it.
+	// Serialize cursor updates only, releasing this lock before any grants.
+	store.workspaceCapacityScanMu.Lock()
+	defer store.workspaceCapacityScanMu.Unlock()
+	lastPool := store.workspaceCapacityLastPool
+	rows, err := store.pool.Query(ctx, `WITH waiting AS MATERIALIZED (
+		SELECT id,sandbox_id,tenant_ref,subject_ref,admission_pool,admission_sequence,capacity_wait_deadline
+		FROM secondbox.operations WHERE admission_sequence IS NOT NULL AND admitted_at IS NULL
+		AND state IN ('pending','running')
+	), heads AS (
+		SELECT DISTINCT ON (admission_pool) * FROM waiting
+		WHERE capacity_wait_deadline>statement_timestamp() ORDER BY admission_pool,admission_sequence
+	), live AS (
+		SELECT * FROM heads ORDER BY (admission_pool<=$2),admission_pool LIMIT $1
+	), expired AS (
+		SELECT o.id,o.sandbox_id,o.tenant_ref,o.subject_ref,o.admission_pool,o.admission_sequence,o.capacity_wait_deadline
+		FROM secondbox.operations o
+		WHERE o.admission_sequence IS NOT NULL AND o.state IN ('pending','running')
+		  AND o.capacity_wait_deadline<=statement_timestamp()
+		  AND (o.admitted_at IS NULL OR EXISTS (
+		    SELECT 1 FROM secondbox.workspaces w WHERE w.sandbox_id=o.sandbox_id
+		    AND w.mutation_operation_id=o.id AND w.mutation_kind IN ('create','clone') AND w.state='creating'
+		  ))
+		ORDER BY o.capacity_wait_deadline,o.admission_sequence LIMIT $1
+	)
+	SELECT id,sandbox_id,tenant_ref,subject_ref,admission_pool,expired FROM (
+		SELECT live.*,false AS expired FROM live UNION ALL SELECT expired.*,true AS expired FROM expired
+	) AS candidates ORDER BY expired DESC,(admission_pool<=$2),admission_pool`, limit, lastPool)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var candidates []workspaceCapacityCandidate
+	for rows.Next() {
+		var candidate workspaceCapacityCandidate
+		var expired bool
+		if err := rows.Scan(&candidate.id, &candidate.sandboxID, &candidate.tenant, &candidate.subject, &candidate.pool, &expired); err != nil {
+			return nil, err
+		}
+		candidates = append(candidates, candidate)
+		if !expired {
+			lastPool = candidate.pool
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	store.workspaceCapacityLastPool = lastPool
+	return candidates, nil
 }
 
 func (store *PostgresControlPlaneStore) grantWorkspaceCapacity(ctx context.Context, c workspaceCapacityCandidate) error {
@@ -126,26 +153,40 @@ func (store *PostgresControlPlaneStore) grantWorkspaceCapacity(ctx context.Conte
 	if err := lockWorkspaceCapacityPool(ctx, tx, c.pool); err != nil {
 		return err
 	}
-	if locked.Workspace.Mutation.OperationID != c.id || locked.DesiredState != contracts.SandboxDesiredStateStopped {
+	if locked.Workspace.Mutation.OperationID != c.id || locked.CurrentInstanceID != "" {
 		return nil
 	}
 	var principal contracts.Principal
 	var account *contracts.ResourceAccount
 	var deadline, now time.Time
+	var admittedAt *time.Time
 	var kind string
 	var older bool
 	err = tx.QueryRow(ctx, `SELECT kind,admission_principal,admission_resource_account,
-		capacity_wait_deadline,statement_timestamp(), EXISTS (
+		capacity_wait_deadline,admitted_at,statement_timestamp(), EXISTS (
 		  SELECT 1 FROM secondbox.operations o WHERE o.admission_pool=$2
 		  AND o.admission_sequence<own.admission_sequence AND o.admitted_at IS NULL
 		  AND o.state IN ('pending','running') AND o.capacity_wait_deadline>statement_timestamp())
-		FROM secondbox.operations own WHERE id=$1 AND state='pending' AND admitted_at IS NULL`, c.id, c.pool).
-		Scan(&kind, &principal, &account, &deadline, &now, &older)
+		FROM secondbox.operations own WHERE id=$1 AND state IN ('pending','running')`, c.id, c.pool).
+		Scan(&kind, &principal, &account, &deadline, &admittedAt, &now, &older)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	if admittedAt != nil {
+		if deadline.After(now) || locked.DesiredState != contracts.SandboxDesiredStateRunning ||
+			locked.Workspace.State != "creating" || (locked.Workspace.Mutation.Kind != "create" && locked.Workspace.Mutation.Kind != "clone") {
+			return nil
+		}
+		if err := expireGrantedWorkspaceCreate(ctx, tx, locked, c.id, now); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	if locked.DesiredState != contracts.SandboxDesiredStateStopped {
+		return nil
 	}
 	finish := func(code, message string) error {
 		if err := failWorkspaceCapacityIntent(ctx, tx, locked, c.id, kind, code, message, now); err != nil {
@@ -190,7 +231,14 @@ func (store *PostgresControlPlaneStore) grantWorkspaceCapacity(ctx context.Conte
 		}
 		return tx.Commit(ctx)
 	}
-	if err := admitResourceAccount(ctx, tx, principal, spec.RequireResourceAccount, account, locked.Resources); err != nil {
+	_, accountRequired, err := rowlock.SandboxResourceAccountPolicy(ctx, tx, locked.SandboxID)
+	if err != nil {
+		return err
+	}
+	if accountRequired && account == nil {
+		return finish("invalid_request", "resourceAccount is now required by the workspace Profile")
+	}
+	if err := admitResourceAccount(ctx, tx, principal, accountRequired, account, locked.Resources); err != nil {
 		if workspaceAccountContention(err) {
 			return deferWithReason("resource_account_quota")
 		}
@@ -287,17 +335,46 @@ func (store *PostgresControlPlaneStore) grantWorkspaceCapacity(ctx context.Conte
 	return tx.Commit(ctx)
 }
 
+// expireGrantedWorkspaceCreate releases compute even when a Runner has not
+// returned its Workspace receipt. A never-delivered command can be withdrawn
+// locally. Otherwise the home stays authoritative until its storage effect settles.
+func expireGrantedWorkspaceCreate(ctx context.Context, tx pgx.Tx, locked rowlock.SandboxWorkspace, id string, now time.Time) error {
+	tag, err := tx.Exec(ctx, `UPDATE secondbox.runner_commands SET runner_id='',state='expired',updated_at=$2
+		WHERE assignment_id=$1 AND kind='local-workspace' AND state='pending' AND delivery_count=0`,
+		locked.Workspace.Mutation.EffectID, now)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 1 {
+		if _, err := tx.Exec(ctx, `UPDATE secondbox.lifecycle_effects SET runner_id='' WHERE id=$1`, locked.Workspace.Mutation.EffectID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE secondbox.workspaces SET home_runner_id='' WHERE id=$1`, locked.WorkspaceID); err != nil {
+			return err
+		}
+		locked.Workspace.HomeRunnerID = ""
+	}
+	return failWorkspaceCapacityIntent(ctx, tx, locked, id, "create", "capacity_wait_expired", "workspace capacity wait expired before compute placement", now)
+}
+
 func failWorkspaceCapacityIntent(ctx context.Context, tx pgx.Tx, locked rowlock.SandboxWorkspace, id, kind, code, message string, now time.Time) error {
-	if kind == "create" {
-		if err := rowlock.FinishUnhomedWorkspaceCreate(ctx, tx, locked, "failed", code, message, now); err != nil {
+	if kind == "create" && locked.Workspace.HomeRunnerID == "" {
+		if err := rowlock.FinishUnhomedWorkspaceCreate(ctx, tx, locked, "deleted", code, message, now); err != nil {
 			return err
 		}
-	} else if locked.Workspace.Mutation.Kind == "start" {
-		if _, err := tx.Exec(ctx, `UPDATE secondbox.workspaces SET mutation_kind='',mutation_id='',mutation_effect_id='',
-			mutation_operation_id='',mutation_state='',mutation_expected_generation=NULL,mutation_target_generation=NULL,updated_at=$2 WHERE id=$1`, locked.WorkspaceID, now); err != nil {
-			return err
+	} else {
+		if locked.Workspace.Mutation.Kind == "start" {
+			if _, err := imagepreparation.CancelSandboxPreparations(ctx, tx, locked.SandboxID, now); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE secondbox.workspaces SET mutation_kind='',mutation_id='',mutation_effect_id='',
+				mutation_operation_id='',mutation_state='',mutation_expected_generation=NULL,mutation_target_generation=NULL,updated_at=$2 WHERE id=$1`, locked.WorkspaceID, now); err != nil {
+				return err
+			}
 		}
-		if _, err := tx.Exec(ctx, `UPDATE secondbox.sandboxes SET revision=revision+1,updated_at=$2 WHERE id=$1`, locked.SandboxID, now); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE secondbox.sandboxes SET desired_state='stopped',resource_account_key=NULL,
+			next_reconcile_at=NULL,reconcile_owner='',reconcile_claim_expires_at=NULL,revision=revision+1,updated_at=$2
+			WHERE id=$1`, locked.SandboxID, now); err != nil {
 			return err
 		}
 	}

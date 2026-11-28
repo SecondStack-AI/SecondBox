@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -29,6 +30,8 @@ type PostgresControlPlaneStore struct {
 	archiveTransfers          workspacearchive.TransferProvider
 	archiveProfileIdleSeconds map[string]int64
 	archiveConfigured         bool
+	workspaceCapacityScanMu   sync.Mutex
+	workspaceCapacityLastPool string
 }
 
 // NewPostgresControlPlaneStore connects to the required PostgreSQL authority.

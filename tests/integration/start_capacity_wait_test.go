@@ -768,7 +768,7 @@ func TestQueuedSnapshotCloneWaitsForItsHomeRunner(t *testing.T) {
 		t.Fatalf("expired clone Operation: %+v, %v", expired, err)
 	}
 	failed, err := fixture.controlPlane.GetSandbox(ctx, fixture.principal, expiring.SandboxID)
-	if err != nil || failed.State != contracts.SandboxStateFailed || failed.Workspace.State != "failed" {
+	if err != nil || failed.State != contracts.SandboxStateDeleted || failed.Workspace.State != "deleted" {
 		t.Fatalf("expired unhomed clone Sandbox: %+v, %v", failed, err)
 	}
 	clone, created, err := fixture.controlPlane.CreateSandboxOperation(ctx, fixture.principal, "queue-snapshot-clone", request)
@@ -802,11 +802,9 @@ func TestQueuedSnapshotCloneWaitsForItsHomeRunner(t *testing.T) {
 	}
 }
 
-// Claiming with a batch size of one exercises the queue sweep independently
-// from the ordinary lifecycle claim limit.
-func (fixture *teardownFixture) reconcileWorkspaceCapacityQueue(t *testing.T) {
+func (fixture *teardownFixture) reconcileWorkspaceCapacityQueue(t *testing.T, limit int) {
 	t.Helper()
-	if _, err := fixture.store.ClaimLifecycleBatch(t.Context(), "fifo-test", time.Now(), time.Minute, 1, ports.LifecycleWakeTriggerNotify); err != nil {
+	if _, err := fixture.store.ClaimLifecycleBatch(t.Context(), "fifo-test", time.Now(), time.Minute, limit, ports.LifecycleWakeTriggerNotify); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -831,7 +829,14 @@ func TestWorkspaceCapacitySweepVisitsIndependentPoolsAndReportsScalableDemand(t 
 	}
 	first := enqueue(blocked)
 	second := enqueue(available)
-	blocked.reconcileWorkspaceCapacityQueue(t)
+	blocked.reconcileWorkspaceCapacityQueue(t, 1)
+	if blocked.poolName < available.poolName {
+		current, err := available.controlPlane.GetOperation(t.Context(), available.principal, second.ID)
+		if err != nil || current.WorkspaceCapacityQueue == nil {
+			t.Fatalf("batch size one did not bound live pool selection: %+v, %v", current, err)
+		}
+	}
+	blocked.reconcileWorkspaceCapacityQueue(t, 1)
 	for _, test := range []struct {
 		fixture *teardownFixture
 		op      contracts.Operation
@@ -846,6 +851,14 @@ func TestWorkspaceCapacitySweepVisitsIndependentPoolsAndReportsScalableDemand(t 
 			t.Fatalf("pool %s demand = %+v, %v", test.fixture.poolName, fleet.Demand, err)
 		}
 	}
+	pending, err := blocked.controlPlane.GetSandbox(t.Context(), blocked.principal, first.SandboxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := blocked.controlPlane.StopSandbox(t.Context(), blocked.principal, first.SandboxID, "clear-queue-pool-test", pending.Revision); err != nil {
+		t.Fatal(err)
+	}
+
 }
 
 func TestWorkspaceCapacityFleetExcludesAccountQuotaWait(t *testing.T) {
@@ -868,7 +881,7 @@ func TestWorkspaceCapacityFleetExcludesAccountQuotaWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture.reconcileWorkspaceCapacityQueue(t)
+	fixture.reconcileWorkspaceCapacityQueue(t, 8)
 	waiting, err := fixture.controlPlane.GetOperation(t.Context(), fixture.principal, second.ID)
 	if err != nil || waiting.WorkspaceCapacityQueue == nil || waiting.WorkspaceCapacityQueue.Reason != "resource_account_quota" {
 		t.Fatalf("quota waiter: %+v, %v", waiting, err)
@@ -876,6 +889,13 @@ func TestWorkspaceCapacityFleetExcludesAccountQuotaWait(t *testing.T) {
 	fleet, err := fixture.store.ReadRunnerFleet(t.Context(), fixture.poolName, time.Now())
 	if err != nil || fleet.Demand.Instances != 1 {
 		t.Fatalf("expected only legacy create %s in demand: %+v, %v", first.ID, fleet.Demand, err)
+	}
+	pending, err := fixture.controlPlane.GetSandbox(t.Context(), fixture.principal, second.SandboxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.controlPlane.StopSandbox(t.Context(), fixture.principal, second.SandboxID, "clear-quota-fleet-test", pending.Revision); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -909,7 +929,7 @@ func testWorkspaceCapacityRevocationAfterGrant(t *testing.T, prepared bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture.reconcileWorkspaceCapacityQueue(t)
+	fixture.reconcileWorkspaceCapacityQueue(t, 8)
 	grant, err := fixture.controlPlane.GetOperation(t.Context(), fixture.principal, op.ID)
 	if err != nil || grant.State != contracts.OperationStatePending || grant.WorkspaceCapacityQueue != nil {
 		t.Fatalf("create grant: %+v, %v", grant, err)
@@ -966,7 +986,7 @@ func TestWorkspaceCapacityGrantedCloneKeepsRunnerSlotAgainstLegacyStart(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture.reconcileWorkspaceCapacityQueue(t)
+	fixture.reconcileWorkspaceCapacityQueue(t, 8)
 	command := fixture.pendingLocalWorkspaceCommand(t, clone.SandboxID)
 	legacy, _, err := fixture.controlPlane.StartSandboxOperation(ctx, fixture.principal, resident, "legacy-start-after-grant", residentStopped.Revision,
 		contracts.StartSandboxRequest{Image: testExecutionImage(), CapacityWaitMilliseconds: 60_000})
@@ -1047,5 +1067,161 @@ func TestSubjectCleanupWithdrawsQueuedCloneBeforeDeletingSnapshot(t *testing.T) 
 	})
 	if err != nil || !found {
 		t.Fatalf("cleanup could not delete the former clone source: found=%t, %v", found, err)
+	}
+}
+
+func TestGrantedWorkspaceCreateExpiresBeforeStorageReceipt(t *testing.T) {
+	for _, delivered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delivered=%t", delivered), func(t *testing.T) {
+			fixture := newTeardownFixture(t)
+			ctx := t.Context()
+			setFixtureProfileInitialState(t, fixture, "running")
+			if _, err := fixture.pool.Exec(ctx, `UPDATE secondbox.runners SET capacity_json=jsonb_set(capacity_json,'{Instances}','1') WHERE id=$1`, fixture.runnerID); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(time.Minute)
+			request := contracts.CreateSandboxRequest{Profile: fixture.profileName, Image: testExecutionImage(),
+				Metadata: map[string]string{}, CapacityWaitMilliseconds: 60_000, CapacityWaitNotAfter: &deadline}
+			first, _, err := fixture.controlPlane.CreateSandboxOperation(ctx, fixture.principal, "granted-create-expiry", request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixture.reconcileWorkspaceCapacityQueue(t, 8)
+			command := fixture.pendingLocalWorkspaceCommand(t, first.SandboxID)
+			if delivered {
+				if _, err := fixture.pool.Exec(ctx, `UPDATE secondbox.runner_commands SET state='delivered',
+					delivery_count=1,target_connection_id=$2 WHERE assignment_id=$1 AND kind='local-workspace'`,
+					command.EffectId, fixture.connectionID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			second, _, err := fixture.controlPlane.CreateSandboxOperation(ctx, fixture.principal, "after-granted-expiry", request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixture.reconcileWorkspaceCapacityQueue(t, 8)
+			waiting, err := fixture.controlPlane.GetOperation(ctx, fixture.principal, second.ID)
+			if err != nil || waiting.WorkspaceCapacityQueue == nil || waiting.WorkspaceCapacityQueue.Reason != "runner_capacity" {
+				t.Fatalf("next create should wait for the grant: %+v, %v", waiting, err)
+			}
+			if _, err := fixture.pool.Exec(ctx, `UPDATE secondbox.operations SET capacity_wait_deadline=clock_timestamp()-interval '1 second' WHERE id=$1`, first.ID); err != nil {
+				t.Fatal(err)
+			}
+			fixture.reconcileWorkspaceCapacityQueue(t, 8)
+			expired, err := fixture.controlPlane.GetOperation(ctx, fixture.principal, first.ID)
+			if err != nil || expired.State != contracts.OperationStateFailed || expired.Error == nil || expired.Error.Code != "capacity_wait_expired" {
+				t.Fatalf("granted create still holds compute after deadline: %+v, %v", expired, err)
+			}
+			granted, err := fixture.controlPlane.GetOperation(ctx, fixture.principal, second.ID)
+			if err != nil || granted.State != contracts.OperationStatePending || granted.WorkspaceCapacityQueue != nil {
+				t.Fatalf("next create did not acquire released compute: %+v, %v", granted, err)
+			}
+			firstSandbox, err := fixture.controlPlane.GetSandbox(ctx, fixture.principal, first.SandboxID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if delivered {
+				if firstSandbox.DesiredState != "stopped" || firstSandbox.Workspace.State != "creating" {
+					t.Fatalf("expiry failed to preserve storage authority: %+v", firstSandbox)
+				}
+			} else if firstSandbox.State != "deleted" || firstSandbox.Workspace.State != "deleted" {
+				t.Fatalf("expiry did not withdraw the undelivered create: %+v", firstSandbox)
+			}
+			fixture.completeWorkspaceCreate(t, second.SandboxID, second.ID)
+			fixture.runLifecycle(t, second.SandboxID, lifecycle.ActionStartInstance)
+			fixture.pendingCommand(t, second.SandboxID, "assignment")
+			deliveries, err := fixture.stateStore.ClaimCommands(ctx, fixture.runnerID, fixture.connectionID, 64, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var assignmentDelivered bool
+			for _, delivery := range deliveries {
+				if assignment := delivery.Message.GetAssignment(); assignment != nil && assignment.GetCorrelation().GetOperationId() == second.ID {
+					assignmentDelivered = true
+				}
+			}
+			if !assignmentDelivered {
+				t.Fatal("expired activation still blocked another Workspace's assignment delivery")
+			}
+			if delivered {
+				fixture.recordLocalWorkspaceSuccess(t, command, command.LogicalCapacityBytes)
+				stopped, err := fixture.controlPlane.GetSandbox(ctx, fixture.principal, first.SandboxID)
+				if err != nil || stopped.State != "stopped" || stopped.DesiredState != "stopped" || stopped.Workspace.State != "ready" || stopped.Instance != nil {
+					t.Fatalf("late receipt did not settle a stopped Workspace: %+v, %v", stopped, err)
+				}
+			}
+		})
+	}
+}
+
+func TestExpiredUnplacedCreateFreesSandboxQuotaAndReplays(t *testing.T) {
+	fixture := newTeardownFixture(t)
+	ctx := t.Context()
+	if _, err := fixture.pool.Exec(ctx, `UPDATE secondbox.subject_quotas SET max_sandboxes=1 WHERE tenant_ref=$1 AND subject_ref=$2`, fixture.tenantRef, fixture.subjectRef); err != nil {
+		t.Fatal(err)
+	}
+	setFixtureProfileInitialState(t, fixture, "running")
+	setFixtureRunnerState(t, fixture, "offline")
+	deadline := time.Now().Add(time.Minute)
+	request := contracts.CreateSandboxRequest{Profile: fixture.profileName, Image: testExecutionImage(), Metadata: map[string]string{},
+		CapacityWaitMilliseconds: 60_000, CapacityWaitNotAfter: &deadline}
+	first, _, err := fixture.controlPlane.CreateSandboxOperation(ctx, fixture.principal, "expired-unplaced-first", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.pool.Exec(ctx, `UPDATE secondbox.operations SET capacity_wait_deadline=clock_timestamp()-interval '1 second' WHERE id=$1`, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	fixture.reconcileWorkspaceCapacityQueue(t, 8)
+	setFixtureRunnerState(t, fixture, "ready")
+	second, created, err := fixture.controlPlane.CreateSandboxOperation(ctx, fixture.principal, "expired-unplaced-replacement", request)
+	if err != nil || !created || second.SandboxID == first.SandboxID {
+		t.Fatalf("replacement did not fit the single-Sandbox quota: %+v, created=%t, %v", second, created, err)
+	}
+	replayed, created, err := fixture.controlPlane.CreateSandboxOperation(ctx, fixture.principal, "expired-unplaced-first", request)
+	if err != nil || created || replayed.ID != first.ID || replayed.State != contracts.OperationStateFailed ||
+		replayed.Error == nil || replayed.Error.Code != "capacity_wait_expired" {
+		t.Fatalf("expected the same expired Operation on replay: %+v, created=%t, %v", replayed, created, err)
+	}
+	fixture.reconcileWorkspaceCapacityQueue(t, 8)
+}
+
+func TestWorkspaceCapacityGrantHonorsNewRequiredResourceAccount(t *testing.T) {
+	fixture := newTeardownFixture(t)
+	ctx := t.Context()
+	setFixtureProfileInitialState(t, fixture, "running")
+	admin := fixtureAdmin(t, fixture.controlPlane)
+	profile, err := fixture.controlPlane.GetProfile(ctx, admin, fixture.profileName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Minute)
+	request := contracts.CreateSandboxRequest{Profile: fixture.profileName, Image: testExecutionImage(), Metadata: map[string]string{},
+		CapacityWaitMilliseconds: 60_000, CapacityWaitNotAfter: &deadline}
+	first, _, err := fixture.controlPlane.CreateSandboxOperation(ctx, fixture.principal, "fifo-account-required-after-enqueue", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := profile.CurrentRevision.Spec
+	spec.RequireResourceAccount = true
+	if _, _, err := fixture.controlPlane.ReviseProfileAtRevisionIdempotent(ctx, admin, fixture.profileName, "fifo-require-account",
+		contracts.ReviseProfileRequest{Spec: spec}, profile.Revision); err != nil {
+		t.Fatal(err)
+	}
+	fixture.reconcileWorkspaceCapacityQueue(t, 8)
+	refused, err := fixture.controlPlane.GetOperation(ctx, fixture.principal, first.ID)
+	if err != nil || refused.State != contracts.OperationStateFailed || refused.Error == nil || refused.Error.Code != "invalid_request" {
+		t.Fatalf("new account policy did not settle queued create: %+v, %v", refused, err)
+	}
+	request.ResourceAccount = &contracts.ResourceAccount{Key: "human:fifo-policy-account",
+		Limits: contracts.ResourceAccountLimits{MaxActiveInstances: 1, MaxVCPUCount: contracts.Unlimited, MaxMemoryBytes: contracts.Unlimited}}
+	second, _, err := fixture.controlPlane.CreateSandboxOperation(ctx, fixture.principal, "fifo-with-required-account", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.reconcileWorkspaceCapacityQueue(t, 8)
+	granted, err := fixture.controlPlane.GetOperation(ctx, fixture.principal, second.ID)
+	if err != nil || granted.State != contracts.OperationStatePending || granted.WorkspaceCapacityQueue != nil {
+		t.Fatalf("attributed create did not proceed after earlier refusal: %+v, %v", granted, err)
 	}
 }

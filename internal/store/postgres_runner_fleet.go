@@ -66,6 +66,9 @@ func (store *PostgresControlPlaneStore) ReadRunnerFleet(ctx context.Context, poo
          AND older.admission_sequence<o.admission_sequence AND older.admitted_at IS NULL
          AND older.state IN ('pending','running') AND older.capacity_wait_deadline>$2
        ))
+     OR (o.id=w.mutation_operation_id AND o.admitted_at IS NOT NULL
+       AND s.desired_state='running' AND w.state='archived'
+       AND w.home_runner_id='' AND w.mutation_kind='start' AND w.mutation_state='queued')
    ))`, pool, now).Scan(
 		&observation.Demand.Instances, &observation.Demand.VCPUCount, &observation.Demand.MemoryBytes,
 		&observation.Demand.WorkspaceBytes, &observation.Demand.OldestWaitAt); err != nil {

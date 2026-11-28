@@ -24,7 +24,7 @@ func (store *PostgresControlPlaneStore) prepareResidentWorkspaceStarts(ctx conte
 		return nil
 	}
 	// Automatic re-homing shares the explicit Profile opt-in of cold tiering.
-	rows, err := store.pool.Query(ctx, `SELECT s.id FROM secondbox.sandboxes s JOIN secondbox.workspaces w ON w.id=s.workspace_id JOIN secondbox.operations o ON o.id=w.mutation_operation_id WHERE s.profile_name=ANY($1) AND s.state='stopped' AND s.desired_state='running' AND s.current_instance_id='' AND w.state='ready' AND w.home_runner_id<>'' AND w.mutation_kind='start' AND w.mutation_state='queued' AND o.kind IN ('start','create') AND o.state IN ('pending','running') AND o.admission_sequence IS NULL ORDER BY s.id LIMIT 32`, profiles)
+	rows, err := store.pool.Query(ctx, `SELECT s.id FROM secondbox.sandboxes s JOIN secondbox.workspaces w ON w.id=s.workspace_id JOIN secondbox.operations o ON o.id=w.mutation_operation_id WHERE s.profile_name=ANY($1) AND s.state='stopped' AND s.desired_state='running' AND s.current_instance_id='' AND w.state='ready' AND w.home_runner_id<>'' AND w.mutation_kind='start' AND w.mutation_state='queued' AND o.kind IN ('start','create') AND o.state IN ('pending','running') AND (o.admission_sequence IS NULL OR o.admitted_at IS NOT NULL) ORDER BY s.id LIMIT 32`, profiles)
 	if err != nil {
 		return err
 	}
@@ -57,6 +57,9 @@ func (store *PostgresControlPlaneStore) prepareResidentWorkspaceStart(ctx contex
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err := rowlock.SandboxQuota(ctx, tx, sandboxID); err != nil {
+		return err
+	}
 	locked, err := rowlock.SandboxWorkspaceByID(ctx, tx, sandboxID)
 	if err != nil {
 		return err
@@ -66,13 +69,26 @@ func (store *PostgresControlPlaneStore) prepareResidentWorkspaceStart(ctx contex
 		return nil
 	}
 	var operationKind, operationState string
-	var deadline *time.Time
+	var deadline, grantedAt *time.Time
 	var fifo bool
-	if err := tx.QueryRow(ctx, `SELECT kind,state,capacity_wait_deadline,admission_sequence IS NOT NULL FROM secondbox.operations WHERE id=$1`, w.Mutation.OperationID).Scan(&operationKind, &operationState, &deadline, &fifo); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT kind,state,capacity_wait_deadline,admitted_at,admission_sequence IS NOT NULL FROM secondbox.operations WHERE id=$1`, w.Mutation.OperationID).Scan(&operationKind, &operationState, &deadline, &grantedAt, &fifo); err != nil {
 		return err
 	}
-	if fifo || (operationKind != "start" && operationKind != "create") || (operationState != "pending" && operationState != "running") || deadline != nil && !deadline.After(now) {
+	if (fifo && grantedAt == nil) || (operationKind != "start" && operationKind != "create") || (operationState != "pending" && operationState != "running") || deadline != nil && !deadline.After(now) {
 		return nil
+	}
+	finishUnauthorized := func() error {
+		if err := failWorkspaceCapacityIntent(ctx, tx, locked, w.Mutation.OperationID, "start", "authorization_denied", "workspace request authority is no longer active", now); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	if fifo {
+		if err := rowlock.AuthorizeWorkspaceCapacityActivation(ctx, tx, locked, w.Mutation.OperationID); errors.Is(err, ports.ErrAuthorizationDenied) {
+			return finishUnauthorized()
+		} else if err != nil {
+			return err
+		}
 	}
 	var specJSON []byte
 	if err := tx.QueryRow(ctx, `SELECT spec_json FROM secondbox.profile_revisions WHERE id=$1`, locked.ProfileRevisionID).Scan(&specJSON); err != nil {
@@ -82,7 +98,9 @@ func (store *PostgresControlPlaneStore) prepareResidentWorkspaceStart(ctx contex
 	if err := json.Unmarshal(specJSON, &spec); err != nil {
 		return err
 	}
-	if err := queueResidentWorkspaceStartArchive(ctx, tx, locked, spec, now, deadline, false); err != nil {
+	if err := queueResidentWorkspaceStartArchive(ctx, tx, locked, spec, now, deadline, fifo); errors.Is(err, ports.ErrAuthorizationDenied) {
+		return finishUnauthorized()
+	} else if err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

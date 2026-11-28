@@ -41,7 +41,7 @@ func IsWorkspaceCapacityActivation(ctx context.Context, tx pgx.Tx, operationID s
 // preparation or first-assignment transaction. Legacy work has no stored principal.
 // The caller holds the quota ledgers and Sandbox/Workspace rows in that order.
 func AuthorizeWorkspaceCapacityActivation(ctx context.Context, tx pgx.Tx, sandbox SandboxWorkspace, operationID string) error {
-	var valid bool
+	var valid, granted bool
 	err := tx.QueryRow(ctx, `
 		SELECT o.state IN ('pending','running')
 		  AND t.state='active' AND (t.expires_at IS NULL OR t.expires_at>clock_timestamp())
@@ -54,19 +54,31 @@ func AuthorizeWorkspaceCapacityActivation(ctx context.Context, tx pgx.Tx, sandbo
 		    AND a.state='active' AND (a.expires_at IS NULL OR a.expires_at>clock_timestamp())
 		    AND a.scopes_json ? 'sandbox:lifecycle' AND t.allowed_application_scopes_json ? 'sandbox:lifecycle'
 		    AND (o.kind<>'create' OR (a.profile_grants_json ? p.name AND t.allowed_profile_grants_json ? p.name))
-		  ))
+		  )), o.admitted_at IS NOT NULL
 		FROM secondbox.operations o
 		JOIN secondbox.tenants t ON t.ref=o.tenant_ref
 		JOIN secondbox.subjects s ON s.tenant_ref=o.tenant_ref AND s.ref=o.subject_ref
 		JOIN secondbox.profile_revisions r ON r.id=$2
 		JOIN secondbox.profiles p ON p.name=r.profile_name
 		WHERE o.id=$1 AND o.sandbox_id=$4 AND o.admission_sequence IS NOT NULL
-		FOR SHARE OF t,s,p`, operationID, sandbox.ProfileRevisionID, sandbox.EgressContext, sandbox.SandboxID).Scan(&valid)
+		FOR SHARE OF t,s,p`, operationID, sandbox.ProfileRevisionID, sandbox.EgressContext, sandbox.SandboxID).Scan(&valid, &granted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
-	if err == nil && !valid {
+	if err != nil {
+		return err
+	}
+	if !valid {
 		return ports.ErrAuthorizationDenied
 	}
-	return err
+	if granted {
+		accountKey, required, err := SandboxResourceAccountPolicy(ctx, tx, sandbox.SandboxID)
+		if err != nil {
+			return err
+		}
+		if required && accountKey == "" {
+			return ports.ErrAuthorizationDenied
+		}
+	}
+	return nil
 }
