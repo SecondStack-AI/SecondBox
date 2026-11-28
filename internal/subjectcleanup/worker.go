@@ -199,6 +199,9 @@ func (worker *Worker) cancelWork(ctx context.Context, item claim, now time.Time)
 	if err := rowlock.TenantAndSubjectQuota(ctx, tx, item.tenantRef, item.subjectRef); err != nil {
 		return fmt.Errorf("SecondBox Subject cleanup cancellation quota lock: %w", err)
 	}
+	if err := withdrawQueuedWorkspaceActivations(ctx, tx, item, now); err != nil {
+		return fmt.Errorf("SecondBox Subject cleanup withdrawal of queued activations: %w", err)
+	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE secondbox.operations
 		SET state='cancelled',error_code='state_conflict',
@@ -214,6 +217,52 @@ func (worker *Worker) cancelWork(ctx context.Context, item claim, now time.Time)
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// The Subject quota lock serializes withdrawal against capacity admission.
+func withdrawQueuedWorkspaceActivations(ctx context.Context, tx pgx.Tx, item claim, now time.Time) error {
+	rows, err := tx.Query(ctx, `
+		SELECT sandbox_id,kind,id FROM secondbox.operations
+		WHERE tenant_ref=$1 AND subject_ref=$2 AND admission_sequence IS NOT NULL
+		  AND admitted_at IS NULL AND state IN ('pending','running')
+		ORDER BY sandbox_id`, item.tenantRef, item.subjectRef)
+	if err != nil {
+		return err
+	}
+	type activation struct{ sandbox, kind, operation string }
+	var intents []activation
+	for rows.Next() {
+		var intent activation
+		if err := rows.Scan(&intent.sandbox, &intent.kind, &intent.operation); err != nil {
+			rows.Close()
+			return err
+		}
+		intents = append(intents, intent)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, intent := range intents {
+		locked, err := rowlock.SandboxWorkspaceByID(ctx, tx, intent.sandbox)
+		if err != nil {
+			return err
+		}
+		if locked.Workspace.Mutation.OperationID != intent.operation {
+			continue
+		}
+		if intent.kind == "create" {
+			if err := rowlock.FinishUnhomedWorkspaceCreate(ctx, tx, locked, "deleted", "state_conflict", "Subject cleanup cancelled the operation", now); err != nil {
+				return err
+			}
+		} else if locked.Workspace.Mutation.Kind == "start" {
+			if _, err := tx.Exec(ctx, `UPDATE secondbox.workspaces SET mutation_kind='',mutation_id='',mutation_effect_id='',
+				mutation_operation_id='',mutation_state='',mutation_expected_generation=NULL,mutation_target_generation=NULL,updated_at=$2 WHERE id=$1`, locked.WorkspaceID, now); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (worker *Worker) deleteSnapshots(ctx context.Context, item claim, now time.Time) error {

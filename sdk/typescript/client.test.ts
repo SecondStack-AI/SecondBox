@@ -1482,3 +1482,31 @@ test("PortTunnel rejects every write after a failed one", async () => {
   await assert.rejects(tunnel.send(new Uint8Array([2])), /failed an earlier write/);
   assert.equal(sends, 2);
 });
+
+test("waitOperation observes workspace queue changes before completion", async () => {
+  const reasons = ["runner_capacity", "resource_account_quota"];
+  const at = "2026-07-28T00:00:00Z";
+  const deadline = "2026-07-28T00:05:00Z";
+  let polls = 0;
+  const fetcher: typeof fetch = async () => {
+    const reason = reasons[polls++];
+    return Response.json({
+      id: "operation-1",
+      kind: "start",
+      state: reason === undefined ? "succeeded" : "pending",
+      requestId: "request-1",
+      createdAt: at,
+      updatedAt: at,
+      workspaceCapacityQueue:
+        reason === undefined ? undefined : { ahead: 1, reason, observedAt: at, deadlineAt: deadline },
+    });
+  };
+  const api = new SecondBox(new SecondBoxClient("https://secondbox.example", "token", fetcher));
+  const observed: Array<string | undefined> = [];
+  const result = await api.waitOperation("operation-1", {
+    intervalMilliseconds: 1,
+    onOperation: (operation) => observed.push(operation.workspaceCapacityQueue?.reason),
+  });
+  assert.equal(result.state, "succeeded");
+  assert.deepEqual(observed, [...reasons, undefined]);
+});

@@ -18,10 +18,16 @@ func TestLostRestoreTargetReturnsToArchiveWithoutLosingIntent(t *testing.T) {
 	storage := openArchiveConfigurationTestStore(t)
 	now := time.Now().UTC()
 	seedLocalWorkspacePolicyAndRunner(t, storage, now)
+	if err := storage.RegisterRunnerPool(t.Context(), contracts.RunnerPool{
+		Name: "pool-local", State: contracts.RunnerPoolStateReady, Architectures: []string{"amd64"},
+		Capabilities: []string{"compute", "local-workspace"}, Revision: 1, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := storage.ConfigureWorkspaceArchives(t.Context(), &archiveTransferTestProvider{}, map[string]int64{"profile-local": 3600}); err != nil {
 		t.Fatal(err)
 	}
-	for _, intent := range []string{"running", "stopped", "deleted", "expired", "recent"} {
+	for _, intent := range []string{"running", "stopped", "deleted", "expired", "recent", "fifo-running"} {
 		t.Run(intent, func(t *testing.T) {
 			workspaceID, sandboxID := seedLocalWorkspace(t, storage, "lost-restore-"+intent, now)
 			ids := []string{sandboxID}
@@ -56,12 +62,24 @@ func TestLostRestoreTargetReturnsToArchiveWithoutLosingIntent(t *testing.T) {
 			if err := insertOperation(t.Context(), tx, "tenant-local", "subject-local", operation); err != nil {
 				t.Fatal(err)
 			}
+			if intent == "fifo-running" {
+				if err := recordWorkspaceCapacityIntent(t.Context(), tx, "pool-local", operation.ID,
+					contracts.Principal{Kind: "platform", ID: "test", TenantRef: "tenant-local", SubjectRef: "subject-local"}, nil); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tx.Exec(t.Context(), `UPDATE secondbox.operations SET admitted_at=$2 WHERE id=$1`, operation.ID, now); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tx.Exec(t.Context(), `UPDATE secondbox.runners SET state='offline',active_connection_id='' WHERE id='replacement-target'`); err != nil {
+					t.Fatal(err)
+				}
+			}
 			seen := now.Add(-time.Hour)
 			if intent == "recent" {
 				seen = now
 			}
 			if _, err := tx.Exec(t.Context(), `
- UPDATE secondbox.sandboxes SET desired_state='running' WHERE id=$1;
+ UPDATE secondbox.sandboxes SET desired_state='running',lifecycle_failure_class='' WHERE id=$1;
  UPDATE secondbox.workspaces SET state='restoring',home_runner_id='',archive_key=$2,
  archive_descriptor_json=$3,mutation_kind='archive_restore',mutation_id=$4,mutation_effect_id=$4,
  mutation_operation_id=$5,mutation_state='queued',mutation_expected_generation=3,mutation_target_generation=3 WHERE id=$6;
@@ -109,9 +127,16 @@ func TestLostRestoreTargetReturnsToArchiveWithoutLosingIntent(t *testing.T) {
 			if residency != wantResidency || commandState != "expired" || source != "runner-home" || phase != "cleanup_queued_sent" {
 				t.Fatalf("residency=%s command=%s orphan=%s/%s", residency, commandState, source, phase)
 			}
-			if intent == "running" {
+			if intent == "running" || intent == "fifo-running" {
 				if mutation != "start" || desired != "running" || startState != "pending" {
 					t.Fatalf("lost original start: mutation=%s desired=%s operation=%s", mutation, desired, startState)
+				}
+				if intent == "fifo-running" {
+					fleet, err := storage.ReadRunnerFleet(t.Context(), "pool-local", now)
+					if err != nil || fleet.Demand.Instances != 1 {
+						t.Fatalf("lost restore has no scalable demand: %+v, %v", fleet.Demand, err)
+					}
+					return
 				}
 				// A reconnected abandoned target stays quarantined, even when it is
 				// the only compatible Runner, until exact orphan deletion succeeds.

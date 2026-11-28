@@ -977,6 +977,7 @@ type SubjectCapacity struct {
 	SubjectRef                           OwnershipRef            `json:"subjectRef"`
 	UnattributedActiveInstancesByProfile map[string]int64        `json:"unattributedActiveInstancesByProfile"`
 	Usage                                QuotaUsage              `json:"usage"`
+	WorkspaceCapacityQueueSupported      *bool                   `json:"workspaceCapacityQueueSupported,omitempty"`
 }
 
 type SubjectCleanupState = string
@@ -1234,6 +1235,13 @@ type Workspace struct {
 	State              string                      `json:"state"`
 	StorageObservation WorkspaceStorageObservation `json:"storageObservation"`
 	UpdatedAt          Timestamp                   `json:"updatedAt"`
+}
+
+type WorkspaceCapacityQueuePosition struct {
+	Ahead      int64     `json:"ahead"`
+	DeadlineAt Timestamp `json:"deadlineAt"`
+	ObservedAt Timestamp `json:"observedAt"`
+	Reason     string    `json:"reason"`
 }
 
 type WorkspacePath = string

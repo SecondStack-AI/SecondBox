@@ -11,7 +11,8 @@ import (
 func archiveStartContinuation(ctx context.Context, tx pgx.Tx, locked *rowlock.SandboxWorkspace, operationID string, now time.Time) (bool, bool, error) {
 	var kind, state string
 	var deadline *time.Time
-	if err := tx.QueryRow(ctx, `SELECT kind,state,capacity_wait_deadline FROM secondbox.operations WHERE id=$1`, operationID).Scan(&kind, &state, &deadline); err != nil {
+	var queued bool
+	if err := tx.QueryRow(ctx, `SELECT kind,state,capacity_wait_deadline,admission_sequence IS NOT NULL AND admitted_at IS NULL FROM secondbox.operations WHERE id=$1`, operationID).Scan(&kind, &state, &deadline, &queued); err != nil {
 		return false, false, err
 	}
 	start := kind == "start" || kind == "create"
@@ -27,5 +28,6 @@ func archiveStartContinuation(ctx context.Context, tx pgx.Tx, locked *rowlock.Sa
 			locked.DesiredState = "stopped"
 		}
 	}
-	return start, start && (state == "pending" || state == "running") && locked.DesiredState == "running", nil
+	keepStart := locked.DesiredState == "running" || (queued && locked.DesiredState == "stopped")
+	return start, start && (state == "pending" || state == "running") && keepStart, nil
 }

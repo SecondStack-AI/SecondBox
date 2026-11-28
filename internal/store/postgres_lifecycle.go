@@ -124,8 +124,22 @@ func (store *PostgresControlPlaneStore) SetSandboxDesiredState(
 		return contracts.Operation{}, ports.ErrGenerationFenced
 	}
 	kind := input.Operation.Kind
+	var queuePool string
+	queuedStart := kind == "start" && input.CapacityWaitNotAfter != nil &&
+		locked.Workspace.State == "ready" && locked.CurrentInstanceID == "" && desired == "stopped"
+	if kind == "start" {
+		if err := tx.QueryRow(ctx, `SELECT spec_json->>'pool' FROM secondbox.profile_revisions WHERE id=$1`, locked.ProfileRevisionID).Scan(&queuePool); err != nil {
+			return contracts.Operation{}, err
+		}
+		if !queuedStart {
+			if err := requireEmptyWorkspaceCapacityQueue(ctx, tx, queuePool); err != nil {
+				return contracts.Operation{}, err
+			}
+		}
+	}
 	finishUnhomedCreate := (kind == "stop" || kind == "delete") && locked.Workspace.HomeRunnerID == "" &&
-		((locked.Workspace.State == "creating" && locked.Workspace.Mutation.Kind == "create" && locked.Workspace.Mutation.State == "queued") || (locked.Workspace.State == "failed" && locked.Workspace.Mutation.State == ""))
+		((locked.Workspace.State == "creating" && (locked.Workspace.Mutation.Kind == "create" || locked.Workspace.Mutation.Kind == "clone") && locked.Workspace.Mutation.State == "queued") ||
+			(locked.Workspace.State == "failed" && locked.Workspace.Mutation.State == ""))
 	deleteWaitingForCreate := kind == "delete" &&
 		(locked.Workspace.Mutation.Kind == "create" ||
 			locked.Workspace.Mutation.Kind == "clone") &&
@@ -188,7 +202,7 @@ func (store *PostgresControlPlaneStore) SetSandboxDesiredState(
 			return contracts.Operation{}, err
 		}
 		if !holdsCompute {
-			if err := admitResourceAccount(ctx, tx, input.Principal, required, input.ResourceAccount, locked.Resources); err != nil {
+			if err := admitResourceAccount(ctx, tx, input.Principal, required, input.ResourceAccount, locked.Resources); err != nil && !(queuedStart && workspaceAccountContention(err)) {
 				return contracts.Operation{}, err
 			}
 		} else if previousKey == "" && required {
@@ -228,9 +242,11 @@ func (store *PostgresControlPlaneStore) SetSandboxDesiredState(
 				!computeQuotaCanFit(subjectQuota, tenantQuota, delta) {
 				return contracts.Operation{}, ports.ErrQuotaExceeded
 			}
-			return contracts.Operation{}, ports.ErrComputeQuotaExceeded
+			if !queuedStart {
+				return contracts.Operation{}, ports.ErrComputeQuotaExceeded
+			}
 		}
-		if locked.Workspace.State != "archived" {
+		if locked.Workspace.State != "archived" && !queuedStart {
 			if err := requireHomeRunnerReady(ctx, tx, locked.Workspace.HomeRunnerID); err != nil {
 				var canOffload bool
 				if store.archiveTransfers != nil && len(store.archiveProfileIdleSeconds) != 0 && errors.Is(err, ports.ErrHomeRunnerUnavailable) {
@@ -253,6 +269,9 @@ func (store *PostgresControlPlaneStore) SetSandboxDesiredState(
 		); err != nil {
 			return contracts.Operation{}, err
 		}
+	}
+	if err := applySandboxCapacityNotAfter(ctx, tx, &input.Operation, input.CapacityWaitNotAfter); err != nil {
+		return contracts.Operation{}, err
 	}
 	databaseSatisfied := observed == contracts.SandboxStateStopped && (kind == "drain" || kind == "stop") || finishUnhomedCreate
 	nextState := observed
@@ -278,12 +297,19 @@ func (store *PostgresControlPlaneStore) SetSandboxDesiredState(
 	} else if kind == "stop" || kind == "delete" {
 		terminationReason = contracts.TerminationReasonRequestedStop
 	}
+	intentDesiredState := input.DesiredState
+	var reconcileAt *time.Time
+	if queuedStart {
+		intentDesiredState = contracts.SandboxDesiredStateStopped
+	} else {
+		reconcileAt = &input.Now
+	}
 	if finishUnhomedCreate {
 		state := "failed"
 		if kind == "delete" {
 			state = "deleted"
 		}
-		if err := finishUnhomedWorkspaceCreate(ctx, tx, locked, state, "create_cancelled", "workspace creation was cancelled before placement", input.Now); err != nil {
+		if err := rowlock.FinishUnhomedWorkspaceCreate(ctx, tx, locked, state, "create_cancelled", "workspace creation was cancelled before placement", input.Now); err != nil {
 			return contracts.Operation{}, err
 		}
 	} else if _, err := tx.Exec(ctx, `
@@ -293,10 +319,10 @@ func (store *PostgresControlPlaneStore) SetSandboxDesiredState(
 		    lifecycle_action='intent_received',
 		    lifecycle_request_metadata_json=$8,lifecycle_termination_reason=$9,
  resource_account_key=CASE WHEN $7='start' AND NOT secondbox.sandbox_quota_active(state,desired_state,current_instance_id) THEN NULLIF($10,'') ELSE resource_account_key END,
-		    revision=revision+1,updated_at=$6
+		    revision=revision+1,updated_at=$11
 		WHERE tenant_ref=$1 AND subject_ref=$2 AND id=$3`,
 		input.Principal.TenantRef, input.Principal.SubjectRef, input.SandboxID,
-		input.DesiredState, nextState, input.Now.UTC(), kind, requestMetadataJSON, terminationReason, input.ResourceAccount.AccountKey(),
+		intentDesiredState, nextState, reconcileAt, kind, requestMetadataJSON, terminationReason, input.ResourceAccount.AccountKey(), input.Now.UTC(),
 	); err != nil {
 		return contracts.Operation{}, fmt.Errorf("SecondBox lifecycle intent update failed: %w", err)
 	}
@@ -313,6 +339,11 @@ func (store *PostgresControlPlaneStore) SetSandboxDesiredState(
 		ctx, tx, input.Principal.TenantRef, input.Principal.SubjectRef, input.Operation,
 	); err != nil {
 		return contracts.Operation{}, err
+	}
+	if queuedStart {
+		if err := recordWorkspaceCapacityIntent(ctx, tx, queuePool, input.Operation.ID, input.Principal, input.ResourceAccount); err != nil {
+			return contracts.Operation{}, err
+		}
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO secondbox.idempotency_records (
@@ -371,6 +402,9 @@ func (store *PostgresControlPlaneStore) ClaimLifecycleBatch(
 		return nil, err
 	}
 	now = now.UTC()
+	if err := store.reconcileWorkspaceCapacityQueue(ctx, batchSize); err != nil {
+		return nil, err
+	}
 	if err := expireLifecycleLeases(ctx, store.pool, now, batchSize); err != nil {
 		return nil, err
 	}

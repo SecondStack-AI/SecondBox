@@ -49,13 +49,27 @@ func (store *PostgresControlPlaneStore) ReadRunnerFleet(ctx context.Context, poo
  FROM secondbox.sandboxes s JOIN secondbox.profile_revisions p ON p.id=s.profile_revision_id
  JOIN secondbox.workspaces w ON w.id=s.workspace_id
  WHERE p.spec_json->>'pool'=$1 AND s.current_instance_id=''
- AND (s.desired_state='running' OR (s.desired_state='stopped' AND s.state='creating'
-   AND w.state='creating' AND w.home_runner_id='' AND w.mutation_kind='create' AND w.mutation_state='queued'))
  AND s.state IN ('creating','stopped','starting','failed') AND s.lifecycle_failure_class=''
  AND w.state IN ('creating','ready','archived','restoring')
  AND EXISTS(SELECT 1 FROM secondbox.operations o WHERE o.sandbox_id=s.id
    AND o.kind IN ('create','start') AND o.state IN ('pending','running')
-   AND (o.capacity_wait_deadline IS NULL OR o.capacity_wait_deadline>$2))`, pool, now).Scan(
+   AND (o.capacity_wait_deadline IS NULL OR o.capacity_wait_deadline>$2)
+   AND (
+     (o.admission_sequence IS NULL AND (s.desired_state='running'
+       OR (s.desired_state='stopped' AND s.state='creating'
+         AND w.state='creating' AND w.home_runner_id='' AND w.mutation_kind='create' AND w.mutation_state='queued')))
+     OR (o.id=w.mutation_operation_id AND o.admission_sequence IS NOT NULL AND o.admitted_at IS NULL
+       AND o.admission_wait_reason='runner_capacity'
+       AND w.home_runner_id='' AND w.mutation_kind IN ('create','start')
+       AND NOT EXISTS (
+         SELECT 1 FROM secondbox.operations older WHERE older.admission_pool=o.admission_pool
+         AND older.admission_sequence<o.admission_sequence AND older.admitted_at IS NULL
+         AND older.state IN ('pending','running') AND older.capacity_wait_deadline>$2
+       ))
+     OR (o.id=w.mutation_operation_id AND o.admitted_at IS NOT NULL
+       AND s.desired_state='running' AND w.state='archived'
+       AND w.home_runner_id='' AND w.mutation_kind='start' AND w.mutation_state='queued')
+   ))`, pool, now).Scan(
 		&observation.Demand.Instances, &observation.Demand.VCPUCount, &observation.Demand.MemoryBytes,
 		&observation.Demand.WorkspaceBytes, &observation.Demand.OldestWaitAt); err != nil {
 		return observation, fmt.Errorf("SecondBox Runner fleet demand: %w", err)

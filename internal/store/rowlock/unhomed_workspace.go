@@ -1,16 +1,16 @@
-package store
+package rowlock
 
 import (
 	"context"
 	"time"
 
 	"github.com/SecondStack-AI/SecondBox/internal/ports"
-	"github.com/SecondStack-AI/SecondBox/internal/store/rowlock"
 	"github.com/jackc/pgx/v5"
 )
 
-// A never-placed create has no Runner-side storage or execution to acknowledge.
-func finishUnhomedWorkspaceCreate(ctx context.Context, tx pgx.Tx, locked rowlock.SandboxWorkspace, state, code, message string, now time.Time) error {
+// FinishUnhomedWorkspaceCreate settles a never-placed Workspace and its commands.
+// The caller holds the quota ledgers and Sandbox/Workspace rows.
+func FinishUnhomedWorkspaceCreate(ctx context.Context, tx pgx.Tx, locked SandboxWorkspace, state, code, message string, now time.Time) error {
 	workspace := locked.Workspace
 	if workspace.HomeRunnerID != "" || workspace.Generation != 1 || locked.CurrentInstanceID != "" || len(workspace.LocalReceipt) != 0 || (workspace.State != "creating" && workspace.State != "failed") || (state != "failed" && state != "deleted") {
 		return ports.ErrWorkspaceMutation

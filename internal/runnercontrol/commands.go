@@ -89,6 +89,8 @@ func (store *PostgresStateStore) ClaimCommands(
 			  command.id
 			LIMIT $3
 		),
+		-- Storage work whose FIFO compute intent expired can still settle
+		-- its receipt. It no longer blocks unrelated Assignment delivery.
 		candidate_commands AS MATERIALIZED (
 			SELECT command.id
 			FROM secondbox.runner_commands AS command
@@ -103,6 +105,12 @@ func (store *PostgresStateStore) ClaimCommands(
 			      FROM secondbox.workspaces AS workspace
 			      WHERE workspace.home_runner_id=$1
 			        AND workspace.state='creating'
+			        AND NOT EXISTS (
+			          SELECT 1 FROM secondbox.operations operation
+			          WHERE operation.id=workspace.mutation_operation_id
+			            AND operation.admission_sequence IS NOT NULL AND operation.admitted_at IS NOT NULL
+			            AND operation.state='failed' AND operation.error_code='capacity_wait_expired'
+			        )
 			    )
 			  )
 			ORDER BY

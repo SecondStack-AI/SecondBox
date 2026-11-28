@@ -173,6 +173,7 @@ export interface CreateRunnerPoolRequest {
 
 export interface CreateSandboxRequest {
   readonly capacityWaitMilliseconds?: number;
+  readonly capacityWaitNotAfter?: string;
   readonly image?: ExecutionImage;
   readonly metadata: Metadata;
   readonly profile: ProfileName;
@@ -540,6 +541,7 @@ export interface Operation {
   readonly startedAt?: Timestamp;
   readonly state: OperationState;
   readonly updatedAt: Timestamp;
+  readonly workspaceCapacityQueue?: WorkspaceCapacityQueuePosition;
 }
 
 export type OperationKind = "prepare_image" | "create" | "start" | "drain" | "stop" | "delete" | "relocate" | "snapshot_create" | "snapshot_delete" | "snapshot_restore" | "subject_cleanup" | "cancel_exec" | "cancel_terminal" | "archive";
@@ -884,6 +886,7 @@ export interface Sandbox {
   readonly lastActivityAt?: Timestamp;
   readonly lifecycle: LifecyclePolicy;
   readonly metadata: Metadata;
+  readonly pendingActivationOperationId?: string;
   readonly profile: ProfileName;
   readonly profileRevisionId: OpaqueID;
   readonly resourceAccountKey?: string;
@@ -963,6 +966,7 @@ export type SpawnFailureKind = "not_found" | "permission_denied" | "invalid_cwd"
 
 export interface StartSandboxRequest {
   readonly capacityWaitMilliseconds?: number;
+  readonly capacityWaitNotAfter?: string;
   readonly image?: ExecutionImage;
   readonly resourceAccount?: ResourceAccount;
 }
@@ -1052,6 +1056,7 @@ export interface SubjectCapacity {
   readonly subjectRef: OwnershipRef;
   readonly unattributedActiveInstancesByProfile: Readonly<Record<string, number>>;
   readonly usage: QuotaUsage;
+  readonly workspaceCapacityQueueSupported?: boolean;
 }
 
 export type SubjectCleanupState = "none" | "pending" | "running" | "succeeded" | "failed";
@@ -1292,6 +1297,13 @@ export interface Workspace {
   readonly state: "creating" | "ready" | "deleting" | "deleted" | "failed" | "archived" | "restoring";
   readonly storageObservation: WorkspaceStorageObservation;
   readonly updatedAt: Timestamp;
+}
+
+export interface WorkspaceCapacityQueuePosition {
+  readonly ahead: number;
+  readonly deadlineAt: Timestamp;
+  readonly observedAt: Timestamp;
+  readonly reason: string;
 }
 
 export type WorkspacePath = string;

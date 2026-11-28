@@ -34,17 +34,21 @@ Snapshot creation is a lifecycle-scoped, revision-guarded, idempotent reflink of
 Creation also accepts optional `resources` (`vcpuCount`, `memoryBytes`, and
 `workspaceBytes`) within the Profile ceilings, and `sourceSnapshotId` to clone
 a ready Snapshot into a new Sandbox on the same home Runner. Clone admission
-requires the source disk capacity and compatible asset identity. See
+requires that Runner to belong to the target Profile's pool and requires the
+source disk capacity and compatible asset identity. See
 [Profiles and authorization](profiles-and-authorization.md) for sizing rules.
 A Profile whose initial state is `running` also starts the Sandbox once its
 Workspace exists, and the create Operation completes only when that start is
 ready. Optional `capacityWaitMilliseconds` bounds that start exactly as it bounds
 an explicit start (see [Lifecycle semantics](#lifecycle-semantics)), measured from
 create admission; on expiry the create Operation fails with
-`capacity_wait_expired` and the Sandbox remains, stopped and wanted stopped, with
-its Workspace; the caller starts that Sandbox rather than creating another, since a
-replayed create returns the same failed Operation. A Profile whose initial state is
-`stopped` ignores the bound.
+`capacity_wait_expired`. If the Workspace is already committed, start the
+retained Sandbox with a fresh revision and a new start key. If the create or
+clone expires before it is assigned a home Runner, the Sandbox and uncreated
+Workspace are marked failed. Submit a new create with a new key and, for a
+clone, an available source Snapshot. Replaying the original create returns
+its failed Operation. A Profile whose initial state is `stopped` ignores the
+start bound.
 
 Tenant and Subject ownership come from the authenticated request context.
 The request cannot select a backend, image, network, port policy, runner pool,
@@ -77,9 +81,13 @@ Operation even after the Sandbox revision advances.
 
 Start accepts optional `image` and `capacityWaitMilliseconds` body members. The Go SDK accepts `StartSandboxRequest` before `LifecycleOptions`; the TypeScript start options include the same optional members.
 
-A start whose home Runner cannot place it yet stays `pending` and is retried by reconciliation; see [Domain and lifecycle](domain-lifecycle.md#unplaced-starts). `capacityWaitMilliseconds` (1 to 3600000) bounds that wait. A start not placed within it fails its Operation with the retryable `capacity_wait_expired` problem, releases the Workspace mutation slot, and leaves the Sandbox wanted `stopped` in its prior observed state, so the abandoned start never boots compute later. The first accepted create or start fixes its placement deadline. A replay with the same idempotency key, account key and operation parameters returns that operation with its original deadline, even when the retry supplies a different remaining wait or omits it. A start that omits it waits until the home Runner places it.
+A start whose home Runner cannot place it yet stays `pending` and is retried by reconciliation. See [Domain and lifecycle](domain-lifecycle.md#unplaced-starts). `capacityWaitMilliseconds` (1 to 3600000) bounds that wait. A start not placed within it fails its Operation with the retryable `capacity_wait_expired` problem, releases the Workspace mutation slot, and leaves the Sandbox wanted `stopped` in its prior observed state.
 
-The bound is admission, not cancellation: a caller that gives up before it still leaves the start pending until it places or expires, and the expiry lands within about one reconciliation poll interval after the deadline. An expired Operation stays failed, so replaying its `Idempotency-Key` returns that failure; starting again needs a fresh read of the Sandbox revision and a new key.
+Send `capacityWaitNotAfter` with `capacityWaitMilliseconds` to join FIFO admission for a resident start or a create whose Profile starts running, including a Snapshot clone. Use the same idempotency key, account key, operation parameters, budget and absolute timestamp on every replay. The accepted Operation keeps its original deadline. For duration-only requests, a replay can change or omit the remaining wait and still returns the original Operation. A start without either bound can wait until its home Runner places it.
+
+A Sandbox with an activation waiting for its first Instance assignment exposes `pendingActivationOperationId`. Use it to resume polling that Operation, including its queue position and reason. A queued create or Snapshot clone that expires before receiving a home Runner releases its Sandbox quota and records the failed Operation without a Workspace.
+
+The lifecycle worker continues processing an accepted request after the caller stops polling. Expiry normally lands within one reconciliation poll interval after the deadline. Replay returns the same failed Operation. For another start of a retained Sandbox, read its current revision and use a new key.
 
 `get` and `list` return durable projections. `inspect` returns the latest generation-fenced guest heartbeat and active-session evidence persisted by the runner path; it does not renew activity or synthesize a fresh observation while no synchronous runner-effect broker exists. `ping` reports that same persisted guest liveness without touch. `touch` explicitly renews useful activity for the current generation and may carry a Lease. `drain` rejects new work immediately, waits only through the profile grace, and then allows stop to fence remaining work. `stop` removes compute without deleting the Sandbox or workspace. `delete` never occurs on connection loss.
 

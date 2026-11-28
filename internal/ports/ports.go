@@ -139,6 +139,7 @@ type PoolCapacityScope struct {
 
 // CreateSandboxInput contains server-resolved identity and transaction evidence.
 type CreateSandboxInput struct {
+	CapacityWaitNotAfter     *time.Time
 	LegacyCapacityWaitHash   func(contracts.CapacityWaitBound) (string, error)
 	ResourceAccount          *contracts.ResourceAccount
 	Resources                *contracts.SandboxResourceRequest
@@ -235,6 +236,7 @@ type WorkspaceMutationCompletion struct {
 
 // LifecycleIntentInput records desired state and one durable asynchronous operation.
 type LifecycleIntentInput struct {
+	CapacityWaitNotAfter   *time.Time
 	LegacyCapacityWaitHash func(contracts.CapacityWaitBound) (string, error)
 	ResourceAccount        *contracts.ResourceAccount
 	Principal              contracts.Principal

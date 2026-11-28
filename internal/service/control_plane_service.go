@@ -448,7 +448,15 @@ func (service *ControlPlaneService) createSandboxOperation(
 			ResourceAccountKey string `json:"resourceAccountKey,omitempty"`
 		}{identity, account.AccountKey()})
 	}
-	requestHash, err := requestHashWithWait(0)
+	hashWait := contracts.CapacityWaitBound(0)
+	if request.CapacityWaitNotAfter != nil {
+		hashWait = request.CapacityWaitMilliseconds
+	}
+	requestHash, err := requestHashWithWait(hashWait)
+	legacyCapacityWaitHash := requestHashWithWait
+	if request.CapacityWaitNotAfter != nil {
+		legacyCapacityWaitHash = nil
+	}
 	if err != nil {
 		return contracts.Sandbox{}, contracts.Operation{}, false, err
 	}
@@ -483,7 +491,7 @@ func (service *ControlPlaneService) createSandboxOperation(
 	storedSandbox, storedOperation, created, err := service.store.CreateSandbox(ctx, ports.CreateSandboxInput{
 		Principal: principal, ResourceAccount: account,
 		Sandbox: sandbox, Operation: operation,
-		IdempotencyKey: idempotencyKey, RequestHash: requestHash, LegacyCapacityWaitHash: requestHashWithWait,
+		IdempotencyKey: idempotencyKey, RequestHash: requestHash, LegacyCapacityWaitHash: legacyCapacityWaitHash, CapacityWaitNotAfter: request.CapacityWaitNotAfter,
 		IdempotencyEnds:   service.idempotencyExpiration(now),
 		WorkspaceEffectID: workspaceEffectID, WorkspaceCommandID: workspaceCommandID,
 		FencingToken: workspaceFence, SourceSnapshotID: request.SourceSnapshotID, Resources: request.Resources,
@@ -601,7 +609,9 @@ func (service *ControlPlaneService) GetSubjectCapacity(ctx context.Context, prin
 	if principal.TenantRef == "" || principal.SubjectRef == "" {
 		return contracts.SubjectCapacity{}, ports.ErrAuthorizationDenied
 	}
-	return service.store.GetSubjectCapacity(ctx, principal.TenantRef, principal.SubjectRef, service.now().UTC())
+	capacity, err := service.store.GetSubjectCapacity(ctx, principal.TenantRef, principal.SubjectRef, service.now().UTC())
+	capacity.WorkspaceCapacityQueueSupported = err == nil
+	return capacity, err
 }
 
 // GetPoolCapacity observes the RunnerPools the caller can place Sandboxes
@@ -694,7 +704,7 @@ func (service *ControlPlaneService) StartSandboxOperation(
 	operation, err := service.setSandboxDesiredState(
 		ctx, principal, sandboxID, "start", contracts.SandboxDesiredStateRunning,
 		idempotencyKey, expectedRevision, request.Image.LifecycleMetadata(),
-		int64(request.CapacityWaitMilliseconds), request.ResourceAccount, &replayed,
+		int64(request.CapacityWaitMilliseconds), request.CapacityWaitNotAfter, request.ResourceAccount, &replayed,
 	)
 	return operation, replayed, err
 }
@@ -709,7 +719,7 @@ func (service *ControlPlaneService) StopSandbox(
 ) (contracts.Operation, error) {
 	return service.setSandboxDesiredState(
 		ctx, principal, sandboxID, "stop", contracts.SandboxDesiredStateStopped,
-		idempotencyKey, expectedRevision, nil, 0, nil, nil,
+		idempotencyKey, expectedRevision, nil, 0, nil, nil, nil,
 	)
 }
 
@@ -723,7 +733,7 @@ func (service *ControlPlaneService) DeleteSandbox(
 ) (contracts.Operation, error) {
 	return service.setSandboxDesiredState(
 		ctx, principal, sandboxID, "delete", contracts.SandboxDesiredStateDeleted,
-		idempotencyKey, expectedRevision, nil, 0, nil, nil,
+		idempotencyKey, expectedRevision, nil, 0, nil, nil, nil,
 	)
 }
 
@@ -842,6 +852,7 @@ func (service *ControlPlaneService) setSandboxDesiredState(
 	expectedRevision int64,
 	requestMetadata map[string]string,
 	capacityWaitMilliseconds int64,
+	capacityWaitNotAfter *time.Time,
 	resourceAccount *contracts.ResourceAccount,
 	replayed *bool,
 ) (contracts.Operation, error) {
@@ -860,9 +871,18 @@ func (service *ControlPlaneService) setSandboxDesiredState(
 			Metadata                 map[string]string           `json:"metadata"`
 			CapacityWaitMilliseconds contracts.CapacityWaitBound `json:"capacityWaitMilliseconds,omitempty"`
 			ResourceAccountKey       string                      `json:"resourceAccountKey,omitempty"`
-		}{kind, requestMetadata, wait, resourceAccount.AccountKey()})
+			CapacityWaitNotAfter     *time.Time                  `json:"capacityWaitNotAfter,omitempty"`
+		}{kind, requestMetadata, wait, resourceAccount.AccountKey(), capacityWaitNotAfter})
 	}
-	requestHash, err := requestHashWithWait(0)
+	hashWait := contracts.CapacityWaitBound(0)
+	if capacityWaitNotAfter != nil {
+		hashWait = contracts.CapacityWaitBound(capacityWaitMilliseconds)
+	}
+	requestHash, err := requestHashWithWait(hashWait)
+	legacyCapacityWaitHash := requestHashWithWait
+	if capacityWaitNotAfter != nil {
+		legacyCapacityWaitHash = nil
+	}
 	if err != nil {
 		return contracts.Operation{}, err
 	}
@@ -885,7 +905,7 @@ func (service *ControlPlaneService) setSandboxDesiredState(
 	storedOperation, err := service.store.SetSandboxDesiredState(ctx, ports.LifecycleIntentInput{
 		Principal: principal, SandboxID: sandboxID, DesiredState: desiredState,
 		Operation: operation, Now: now, ResourceAccount: resourceAccount,
-		IdempotencyKey: idempotencyKey, RequestHash: requestHash, LegacyCapacityWaitHash: requestHashWithWait,
+		IdempotencyKey: idempotencyKey, RequestHash: requestHash, LegacyCapacityWaitHash: legacyCapacityWaitHash, CapacityWaitNotAfter: capacityWaitNotAfter,
 		IdempotencyEnds: service.idempotencyExpiration(now), ExpectedRevision: expectedRevision,
 		AuditEvent: audit,
 	})
@@ -950,7 +970,7 @@ func (service *ControlPlaneService) MutateSandbox(
 	var replayed bool
 	operation, err := service.setSandboxDesiredState(
 		ctx, principal, sandboxID, kind, desiredState, idempotencyKey,
-		expectedRevision, nil, 0, nil, &replayed,
+		expectedRevision, nil, 0, nil, nil, &replayed,
 	)
 	return operation, replayed, err
 }

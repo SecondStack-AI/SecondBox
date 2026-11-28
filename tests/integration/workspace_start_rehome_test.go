@@ -69,9 +69,11 @@ func rehomeImageManifest(t *testing.T) []byte {
 }
 
 func TestStoppedStartRehomesFromUnavailableCapacityPreservingOperation(t *testing.T) {
-	for _, mode := range []string{"full", "draining", "storage_denied"} {
+	for _, mode := range []string{"full", "draining", "storage_denied", "fifo-full", "fifo-draining", "fifo-drain-after-grant"} {
 		t.Run(mode, func(t *testing.T) {
-			draining := mode == "draining"
+			fifo := strings.HasPrefix(mode, "fifo-")
+			drainAfterGrant := mode == "fifo-drain-after-grant"
+			draining := strings.HasSuffix(mode, "draining")
 			fixture := newTeardownFixture(t)
 			if err := fixture.store.ConfigureWorkspaceArchives(t.Context(), startRehomeArchiveProvider{}, map[string]int64{fixture.profileName: 3600}); err != nil {
 				t.Fatal(err)
@@ -98,17 +100,37 @@ func TestStoppedStartRehomesFromUnavailableCapacityPreservingOperation(t *testin
 				if _, err := fixture.stateStore.RecordHeartbeat(t.Context(), heartbeat, time.Now().UTC()); err != nil {
 					t.Fatal(err)
 				}
-			} else if _, err := fixture.pool.Exec(t.Context(), `UPDATE secondbox.runners SET reserved_capacity_json=capacity_json WHERE id=$1`, fixture.runnerID); err != nil {
-				t.Fatal(err)
+			} else if !drainAfterGrant {
+				if _, err := fixture.pool.Exec(t.Context(), `UPDATE secondbox.runners SET reserved_capacity_json=capacity_json WHERE id=$1`, fixture.runnerID); err != nil {
+					t.Fatal(err)
+				}
 			}
 			image := contracts.ExecutionImage{Reference: "registry.example/secondbox/integration-agent:mutable"}
-			operation, _, err := fixture.controlPlane.StartSandboxOperation(t.Context(), fixture.principal, sandboxID, "rehome-start", stopped.Revision, contracts.StartSandboxRequest{Image: image, CapacityWaitMilliseconds: 60_000})
+			request := contracts.StartSandboxRequest{Image: image, CapacityWaitMilliseconds: 60_000}
+			if fifo {
+				deadline := time.Now().Add(time.Minute)
+				request.CapacityWaitNotAfter = &deadline
+			}
+			operation, _, err := fixture.controlPlane.StartSandboxOperation(t.Context(), fixture.principal, sandboxID, "rehome-start", stopped.Revision, request)
 			if err != nil {
 				t.Fatal(err)
 			}
 			// The old home may already be retrieving this same start's image.
-			fixture.reconcileWithoutPreparation(t, sandboxID, time.Now().UTC())
-			if draining {
+			if fifo {
+				fixture.reconcileWorkspaceCapacityQueue(t, 8)
+			} else {
+				fixture.reconcileWithoutPreparation(t, sandboxID, time.Now().UTC())
+			}
+			if drainAfterGrant {
+				granted, err := fixture.controlPlane.GetOperation(t.Context(), fixture.principal, operation.ID)
+				if err != nil || granted.WorkspaceCapacityQueue != nil {
+					t.Fatalf("expected a grant before starting Runner drain: %+v, %v", granted, err)
+				}
+				if _, err := fixture.pool.Exec(t.Context(), `UPDATE secondbox.runners SET state='draining',drain_phase='draining' WHERE id=$1`, fixture.runnerID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if draining && !fifo {
 				sequence := fixture.nextSequence()
 				fixture.recordRunnerEvent(t, fixture.runnerID, fixture.connectionID, runnercontrol.EventImagePreparation, &runnerv1.RunnerToControlPlane{Message: &runnerv1.RunnerToControlPlane_PrepareImageResult{PrepareImageResult: &runnerv1.PrepareImageResult{MessageId: "resolved-source-image", Sequence: sequence, OperationId: operation.ID, ResolvedDigest: "sha256:" + strings.Repeat("c", 64), Manifest: rehomeImageManifest(t)}}})
 			}
@@ -124,6 +146,12 @@ func TestStoppedStartRehomesFromUnavailableCapacityPreservingOperation(t *testin
 			exported, err := fixture.controlPlane.GetOperation(t.Context(), fixture.principal, operation.ID)
 			if err != nil || exported.State != contracts.OperationStatePending || exported.CompletedAt != nil {
 				t.Fatalf("start completed at export: %#v error=%v", exported, err)
+			}
+			if fifo && !drainAfterGrant {
+				if exported.WorkspaceCapacityQueue == nil {
+					t.Fatal("FIFO start lost its place before securing a restore target")
+				}
+				fixture.reconcileWorkspaceCapacityQueue(t, 8)
 			}
 			if err := fixture.store.ReconcileWorkspaceArchives(t.Context(), time.Now().UTC(), map[string]int64{fixture.profileName: 3600}); err != nil {
 				t.Fatal(err)
@@ -155,18 +183,20 @@ func TestStoppedStartRehomesFromUnavailableCapacityPreservingOperation(t *testin
 				t.Fatal(err)
 			}
 			wantReference := image.Reference
-			if draining {
+			if draining && !fifo {
 				wantReference = contracts.ExecutionImageDigestReference(image.Reference, "sha256:"+strings.Repeat("c", 64))
 			}
 			if got := targetEnvelope.GetPrepareImage().Reference; got != wantReference {
 				t.Fatalf("target image reference=%q want=%q (source preparation completed=%t)", got, wantReference, draining)
 			}
 			manifest := rehomeImageManifest(t)
-			lateSequence := fixture.nextSequence()
-			fixture.recordRunnerEvent(t, fixture.runnerID, fixture.connectionID, runnercontrol.EventImagePreparation, &runnerv1.RunnerToControlPlane{Message: &runnerv1.RunnerToControlPlane_PrepareImageResult{PrepareImageResult: &runnerv1.PrepareImageResult{MessageId: fmt.Sprintf("old-home-image-%d", lateSequence), Sequence: lateSequence, OperationId: operation.ID, ResolvedDigest: "sha256:" + strings.Repeat("c", 64), Manifest: manifest}}})
-			var prepState string
-			if err := fixture.pool.QueryRow(t.Context(), `SELECT state FROM secondbox.lifecycle_effects WHERE id=$1`, targetPreparation).Scan(&prepState); err != nil || prepState != "queued" {
-				t.Fatalf("late source changed target preparation state=%q error=%v", prepState, err)
+			if !fifo {
+				lateSequence := fixture.nextSequence()
+				fixture.recordRunnerEvent(t, fixture.runnerID, fixture.connectionID, runnercontrol.EventImagePreparation, &runnerv1.RunnerToControlPlane{Message: &runnerv1.RunnerToControlPlane_PrepareImageResult{PrepareImageResult: &runnerv1.PrepareImageResult{MessageId: fmt.Sprintf("old-home-image-%d", lateSequence), Sequence: lateSequence, OperationId: operation.ID, ResolvedDigest: "sha256:" + strings.Repeat("c", 64), Manifest: manifest}}})
+				var prepState string
+				if err := fixture.pool.QueryRow(t.Context(), `SELECT state FROM secondbox.lifecycle_effects WHERE id=$1`, targetPreparation).Scan(&prepState); err != nil || prepState != "queued" {
+					t.Fatalf("late source changed target preparation state=%q error=%v", prepState, err)
+				}
 			}
 			fixture.recordRunnerEvent(t, target, targetConnection, runnercontrol.EventImagePreparation, &runnerv1.RunnerToControlPlane{Message: &runnerv1.RunnerToControlPlane_PrepareImageResult{PrepareImageResult: &runnerv1.PrepareImageResult{MessageId: "target-rehome-image", Sequence: 2, OperationId: targetPreparation, ResolvedDigest: "sha256:" + strings.Repeat("c", 64), Manifest: manifest}}})
 			fixture.runLifecycle(t, sandboxID, lifecycle.ActionStartInstance)

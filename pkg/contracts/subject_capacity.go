@@ -12,6 +12,7 @@ type SubjectCapacity struct {
 	Available                            QuotaHeadroom           `json:"available"`
 	ObservedAt                           time.Time               `json:"observedAt"`
 	UnattributedActiveInstancesByProfile map[string]int64        `json:"unattributedActiveInstancesByProfile"`
+	WorkspaceCapacityQueueSupported      bool                    `json:"workspaceCapacityQueueSupported,omitempty"`
 }
 
 type QuotaHeadroom struct {

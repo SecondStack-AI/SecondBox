@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -29,6 +30,8 @@ type PostgresControlPlaneStore struct {
 	archiveTransfers          workspacearchive.TransferProvider
 	archiveProfileIdleSeconds map[string]int64
 	archiveConfigured         bool
+	workspaceCapacityScanMu   sync.Mutex
+	workspaceCapacityLastPool string
 }
 
 // NewPostgresControlPlaneStore connects to the required PostgreSQL authority.
@@ -400,9 +403,17 @@ func (store *PostgresControlPlaneStore) CreateSandbox(
 	if err != nil {
 		return contracts.Sandbox{}, contracts.Operation{}, false, err
 	}
+	runningCreate := profile.CurrentRevision.Spec.Lifecycle.InitialState == contracts.SandboxDesiredStateRunning
+	queuedCreate := runningCreate && input.CapacityWaitNotAfter != nil
+	pool := profile.CurrentRevision.Spec.Pool
+	if runningCreate && !queuedCreate {
+		if err := requireEmptyWorkspaceCapacityQueue(ctx, tx, pool); err != nil {
+			return contracts.Sandbox{}, contracts.Operation{}, false, err
+		}
+	}
 	resourceAccountKey := ""
-	if profile.CurrentRevision.Spec.Lifecycle.InitialState == contracts.SandboxDesiredStateRunning {
-		if err := admitResourceAccount(ctx, tx, input.Principal, profile.CurrentRevision.Spec.RequireResourceAccount, input.ResourceAccount, resolvedResources); err != nil {
+	if runningCreate {
+		if err := admitResourceAccount(ctx, tx, input.Principal, profile.CurrentRevision.Spec.RequireResourceAccount, input.ResourceAccount, resolvedResources); err != nil && !(queuedCreate && workspaceAccountContention(err)) {
 			return contracts.Sandbox{}, contracts.Operation{}, false, err
 		}
 		resourceAccountKey = input.ResourceAccount.AccountKey()
@@ -425,14 +436,26 @@ func (store *PostgresControlPlaneStore) CreateSandbox(
 	} else {
 		tenantEgressContext = nil
 	}
-	waitForInitialCapacity := input.SourceSnapshotID == "" && input.Operation.CapacityWaitDeadline != nil && store.archiveTransfers != nil
+	if err := applySandboxCapacityNotAfter(ctx, tx, &input.Operation, input.CapacityWaitNotAfter); err != nil {
+		return contracts.Sandbox{}, contracts.Operation{}, false, err
+	}
+	waitForInitialCapacity := queuedCreate ||
+		(input.SourceSnapshotID == "" && input.Operation.CapacityWaitDeadline != nil && store.archiveTransfers != nil)
 	if err := ensureCompatibleRunnerPool(ctx, tx, profile.CurrentRevision.Spec, waitForInitialCapacity); err != nil {
 		return contracts.Sandbox{}, contracts.Operation{}, false, err
 	}
 	homeRunnerID := ""
-	if input.SourceSnapshotID == "" {
+	switch {
+	case queuedCreate:
+		if input.SourceSnapshotID != "" {
+			// The clone effect retains the source Snapshot while no Runner is bound.
+			if _, err := lockSnapshotCloneHome(ctx, tx, input.Principal, input.SourceSnapshotID, placementSpec, input.Sandbox.CreatedAt); err != nil {
+				return contracts.Sandbox{}, contracts.Operation{}, false, err
+			}
+		}
+	case input.SourceSnapshotID == "":
 		homeRunnerID, err = selectInitialHomeRunner(ctx, tx, placementSpec, tenantEgressContext)
-	} else {
+	default:
 		homeRunnerID, err = selectSnapshotCloneHomeRunner(
 			ctx,
 			tx,
@@ -476,7 +499,9 @@ func (store *PostgresControlPlaneStore) CreateSandbox(
 			!computeQuotaCanFit(subjectQuota, tenantQuota, tenantDelta) {
 			return contracts.Sandbox{}, contracts.Operation{}, false, ports.ErrQuotaExceeded
 		}
-		return contracts.Sandbox{}, contracts.Operation{}, false, ports.ErrComputeQuotaExceeded
+		if !queuedCreate {
+			return contracts.Sandbox{}, contracts.Operation{}, false, ports.ErrComputeQuotaExceeded
+		}
 	}
 
 	sandbox := input.Sandbox
@@ -497,6 +522,9 @@ func (store *PostgresControlPlaneStore) CreateSandbox(
 			errors.New("SecondBox Workspace create effect identity and fence are required")
 	}
 	sandbox.DesiredState = profile.CurrentRevision.Spec.Lifecycle.InitialState
+	if queuedCreate {
+		sandbox.DesiredState = contracts.SandboxDesiredStateStopped
+	}
 	sandbox.State = contracts.SandboxStateCreating
 	input.Operation.State = contracts.OperationStatePending
 	initialLifecycleIntent := "create_workspace"
@@ -569,6 +597,11 @@ func (store *PostgresControlPlaneStore) CreateSandbox(
 		ctx, tx, sandbox.TenantRef, sandbox.SubjectRef, input.Operation,
 	); err != nil {
 		return contracts.Sandbox{}, contracts.Operation{}, false, err
+	}
+	if queuedCreate {
+		if err := recordWorkspaceCapacityIntent(ctx, tx, pool, input.Operation.ID, input.Principal, input.ResourceAccount); err != nil {
+			return contracts.Sandbox{}, contracts.Operation{}, false, err
+		}
 	}
 	localCommand := &runnerv1.LocalWorkspaceCommand{
 		CommandVersion: 1,
@@ -869,10 +902,22 @@ func getOperationWithQuerier(
 	var errorCode, errorMessage, snapshotID string
 	var retryable bool
 	var requestMetadataJSON []byte
+	var queueAhead *int64
+	var queueReason string
+	var observedAt time.Time
 	err := querier.QueryRow(ctx, `
 		SELECT id,tenant_ref,subject_ref,sandbox_id,snapshot_id,kind,state,request_id,request_metadata_json,error_code,error_message,retryable,
-		       created_at,started_at,completed_at,updated_at,capacity_wait_deadline
-		FROM secondbox.operations `+where+` ORDER BY created_at LIMIT 1`,
+		       created_at,started_at,completed_at,updated_at,capacity_wait_deadline,
+		       CASE WHEN current_operation.admission_sequence IS NOT NULL
+		         AND current_operation.admitted_at IS NULL AND current_operation.state IN ('pending','running')
+		         AND current_operation.capacity_wait_deadline > statement_timestamp()
+		       THEN (SELECT count(*) FROM secondbox.operations AS older
+		         WHERE older.admission_pool=current_operation.admission_pool
+		           AND older.admission_sequence<current_operation.admission_sequence
+		           AND older.admitted_at IS NULL AND older.state IN ('pending','running')
+		           AND older.capacity_wait_deadline>statement_timestamp()) END,
+		       admission_wait_reason,statement_timestamp()
+		FROM secondbox.operations AS current_operation `+where+` ORDER BY created_at LIMIT 1`,
 		tenantRef, subjectRef, identifier,
 	).Scan(
 		&operation.ID, &operation.TenantRef, &operation.SubjectRef,
@@ -880,12 +925,16 @@ func getOperationWithQuerier(
 		&requestMetadataJSON,
 		&errorCode, &errorMessage, &retryable, &operation.CreatedAt, &operation.StartedAt,
 		&operation.CompletedAt, &operation.UpdatedAt, &operation.CapacityWaitDeadline,
+		&queueAhead, &queueReason, &observedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return contracts.Operation{}, ports.ErrSandboxNotFound
 	}
 	if err != nil {
 		return contracts.Operation{}, fmt.Errorf("SecondBox Operation lookup failed: %w", err)
+	}
+	if queueAhead != nil {
+		operation.WorkspaceCapacityQueue = &contracts.WorkspaceCapacityQueuePosition{Ahead: *queueAhead, Reason: queueReason, DeadlineAt: *operation.CapacityWaitDeadline, ObservedAt: observedAt}
 	}
 	if errorCode != "" {
 		operation.Error = &contracts.Problem{
@@ -1137,7 +1186,10 @@ const sandboxSelect = `
 	       instance.created_at,instance.updated_at,instance.ready_at,instance.guest_heartbeat_at,instance.stopped_at,instance.guest_features,
 	       instance.requested_image_reference,instance.resolved_image_digest,
 	       sandbox.execution_image_reference,sandbox.execution_image_digest,
- COALESCE(CASE WHEN secondbox.sandbox_quota_active(sandbox.state,sandbox.desired_state,sandbox.current_instance_id) THEN sandbox.resource_account_key END,'')
+ COALESCE(CASE WHEN secondbox.sandbox_quota_active(sandbox.state,sandbox.desired_state,sandbox.current_instance_id) THEN sandbox.resource_account_key END,''),
+ COALESCE((SELECT o.id FROM secondbox.operations o WHERE o.id=workspace.mutation_operation_id
+  AND o.admission_sequence IS NOT NULL AND o.state IN ('pending','running')
+  AND sandbox.current_instance_id=''),'')
 	FROM secondbox.sandboxes AS sandbox
 	JOIN secondbox.workspaces AS workspace ON workspace.id=sandbox.workspace_id
  JOIN secondbox.profile_revisions AS pinned_profile ON pinned_profile.id=sandbox.profile_revision_id
@@ -1168,7 +1220,7 @@ func scanSandbox(row rowScanner) (contracts.Sandbox, error) {
 		&instanceID, &instanceState, &guestLiveness, &terminationReason,
 		&instanceCreatedAt, &instanceUpdatedAt, &readyAt, &guestHeartbeatAt, &stoppedAt, &guestFeatures,
 		&requestedImageReference, &resolvedImageDigest,
-		&pinnedImage.RequestedReference, &pinnedImage.ResolvedDigest, &sandbox.ResourceAccountKey,
+		&pinnedImage.RequestedReference, &pinnedImage.ResolvedDigest, &sandbox.ResourceAccountKey, &sandbox.PendingActivationOperationID,
 	); err != nil {
 		return contracts.Sandbox{}, err
 	}
@@ -1414,26 +1466,9 @@ func selectSnapshotCloneHomeRunner(
 	egressContext *string,
 	now time.Time,
 ) (string, error) {
-	var (
-		homeRunnerID  string
-		snapshotState string
-		snapshotSize  int64
-		retainUntil   *time.Time
-	)
-	if err := tx.QueryRow(ctx, `
-		SELECT snapshot.home_runner_id,snapshot.size_bytes,snapshot.state,snapshot.retain_until
-		FROM secondbox.snapshots AS snapshot
-		WHERE snapshot.id=$1 AND snapshot.tenant_ref=$2 AND snapshot.subject_ref=$3
-		FOR UPDATE OF snapshot`,
-		snapshotID, principal.TenantRef, principal.SubjectRef,
-	).Scan(
-		&homeRunnerID, &snapshotSize, &snapshotState, &retainUntil,
-	); err != nil {
-		return "", mapNotFound(err, ports.ErrSnapshotNotFound)
-	}
-	if snapshotState != "ready" || retainUntil != nil && !retainUntil.After(now.UTC()) ||
-		snapshotSize != spec.Resources.WorkspaceBytes {
-		return "", ports.ErrSnapshotUnavailable
+	homeRunnerID, err := lockSnapshotCloneHome(ctx, tx, principal, snapshotID, spec, now)
+	if err != nil {
+		return "", err
 	}
 	return selectRunnerForPlacement(ctx, tx, spec, runnerPlacementOptions{
 		exactRunnerID:         homeRunnerID,
@@ -1441,6 +1476,43 @@ func selectSnapshotCloneHomeRunner(
 		errorPrefix:           "SecondBox Snapshot home Runner",
 		requiredEgressContext: egressContext,
 	})
+}
+
+func lockSnapshotCloneHome(
+	ctx context.Context,
+	tx pgx.Tx,
+	principal contracts.Principal,
+	snapshotID string,
+	spec contracts.ProfileRevisionSpec,
+	now time.Time,
+) (string, error) {
+	var (
+		homeRunnerID  string
+		homePool      string
+		snapshotState string
+		snapshotSize  int64
+		retainUntil   *time.Time
+	)
+	if err := tx.QueryRow(ctx, `
+		SELECT snapshot.home_runner_id,COALESCE(runner.pool_name,''),snapshot.size_bytes,snapshot.state,snapshot.retain_until
+		FROM secondbox.snapshots AS snapshot
+		LEFT JOIN secondbox.runners AS runner ON runner.id=snapshot.home_runner_id
+		WHERE snapshot.id=$1 AND snapshot.tenant_ref=$2 AND snapshot.subject_ref=$3
+		FOR UPDATE OF snapshot`,
+		snapshotID, principal.TenantRef, principal.SubjectRef,
+	).Scan(
+		&homeRunnerID, &homePool, &snapshotSize, &snapshotState, &retainUntil,
+	); err != nil {
+		return "", mapNotFound(err, ports.ErrSnapshotNotFound)
+	}
+	if homeRunnerID == "" || snapshotState != "ready" || retainUntil != nil && !retainUntil.After(now.UTC()) ||
+		snapshotSize != spec.Resources.WorkspaceBytes {
+		return "", ports.ErrSnapshotUnavailable
+	}
+	if homePool != spec.Pool {
+		return "", fmt.Errorf("%w: Snapshot home Runner is outside the target Profile's Runner pool", ports.ErrSnapshotUnavailable)
+	}
+	return homeRunnerID, nil
 }
 
 type quotaUsage struct {

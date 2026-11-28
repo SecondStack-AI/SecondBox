@@ -48,6 +48,13 @@ func admitResourceAccount(ctx context.Context, tx pgx.Tx, principal contracts.Pr
 	if err := tx.QueryRow(ctx, `SELECT count(*),COALESCE(sum(vcpu_count),0),COALESCE(sum(memory_bytes),0)`+activeResourceAccountRows, principal.TenantRef, principal.SubjectRef, account.Key).Scan(&instances, &cpu, &memory); err != nil {
 		return fmt.Errorf("SecondBox resource account admission query failed: %w", err)
 	}
+	if refusal := resourceAccountQuotaRefusal(account, resources, instances, cpu, memory); refusal != nil {
+		return refusal
+	}
+	return nil
+}
+
+func resourceAccountQuotaRefusal(account *contracts.ResourceAccount, resources contracts.SandboxResources, instances, cpu, memory int64) *ports.ResourceAccountQuotaError {
 	axes := []struct {
 		name            string
 		limit           contracts.PolicyLimit
@@ -57,10 +64,19 @@ func admitResourceAccount(ctx context.Context, tx pgx.Tx, principal contracts.Pr
 		{"maxVcpuCount", account.Limits.MaxVCPUCount, cpu, resources.VCPUCount},
 		{"maxMemoryBytes", account.Limits.MaxMemoryBytes, memory, resources.MemoryBytes},
 	}
+	var contention *ports.ResourceAccountQuotaError
 	for _, axis := range axes {
 		if !axis.limit.IsUnlimited() && axis.requested > int64(axis.limit)-axis.used {
-			return &ports.ResourceAccountQuotaError{Refusal: contracts.ResourceAccountQuotaRefusal{AccountKey: account.Key, Axis: axis.name, Used: axis.used, Requested: axis.requested, Limit: int64(axis.limit)}}
+			refusal := &ports.ResourceAccountQuotaError{Refusal: contracts.ResourceAccountQuotaRefusal{AccountKey: account.Key, Axis: axis.name, Used: axis.used, Requested: axis.requested, Limit: int64(axis.limit)}}
+			// Check every axis before classifying contention. Release cannot help
+			// when the request alone exceeds any configured limit.
+			if !refusal.CanFitAfterRelease() {
+				return refusal
+			}
+			if contention == nil {
+				contention = refusal
+			}
 		}
 	}
-	return nil
+	return contention
 }

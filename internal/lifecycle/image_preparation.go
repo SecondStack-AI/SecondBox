@@ -45,6 +45,15 @@ func (broker *PostgresEffectBroker) prepareStartImage(ctx context.Context, claim
 			return nil, "", false, err
 		}
 		defer tx.Rollback(ctx)
+		fifoActivation, err := rowlock.IsWorkspaceCapacityActivation(ctx, tx, plan.operationID)
+		if err != nil {
+			return nil, "", false, err
+		}
+		if fifoActivation {
+			if err := rowlock.SandboxQuota(ctx, tx, claim.SandboxID); err != nil {
+				return nil, "", false, err
+			}
+		}
 		locked, err := rowlock.SandboxWorkspaceByID(ctx, tx, claim.SandboxID)
 		if err != nil {
 			return nil, "", false, err
@@ -55,6 +64,11 @@ func (broker *PostgresEffectBroker) prepareStartImage(ctx context.Context, claim
 		}
 		if locked.Revision != claim.Revision || locked.ReconcileOwner != claim.WorkerID || locked.Generation != plan.generation || locked.DesiredState != "running" || locked.CurrentInstanceID != "" || locked.Workspace.State != "ready" || !validMutation || locked.Workspace.HomeRunnerID != home {
 			return nil, "", false, ports.ErrRevisionConflict
+		}
+		if fifoActivation {
+			if err := rowlock.AuthorizeWorkspaceCapacityActivation(ctx, tx, locked, plan.operationID); err != nil {
+				return nil, "", false, err
+			}
 		}
 		reference := plan.image.RequestedReference
 		if restorePhase != "" {
