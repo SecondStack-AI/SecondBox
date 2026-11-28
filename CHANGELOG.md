@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## 0.35.0 - 2026-11-28
+
+SecondBox now queues bounded workspace starts and running creates in arrival
+order per Runner pool. Migration 0045 applies in place. See the
+[v0.35.0 release notes](docs/releases/v0.35.0.md).
+
+### Added
+
+- Applications can show the workspace queue position, waiting reason and
+  expiry bound for resident starts, running creates and running Snapshot
+  clones. Clients can resume the same wait after reconnecting.
+- Queued starts keep their place during archive export on Profiles configured
+  for automatic rehoming.
+
+### Upgrade notes
+
+- Update the control plane before sending absolute wait deadlines. Use
+  both original wait fields when replaying an accepted request.
+
 ## 0.34.0 - 2026-11-28
 
 Applications can enforce compute allowances for individual resource accounts within a Subject. This release adds migration 0044 and updates existing v0.33.0 deployments in place. It also expands gVisor address capacity to 1,024 slots per Runner; Public API v1, Runner protocol 8, standard Profile revisions and Firecracker bundles remain unchanged. See the [v0.34.0 release notes](docs/releases/v0.34.0.md).
