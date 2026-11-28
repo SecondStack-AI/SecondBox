@@ -533,27 +533,28 @@ type ActivitySession struct {
 
 // Sandbox is durable Project intent pinned to one immutable ProfileRevision.
 type Sandbox struct {
-	ResourceAccountKey string                `json:"resourceAccountKey,omitempty"`
-	Image              *PublicExecutionImage `json:"image,omitempty"`
-	Lifecycle          LifecyclePolicy       `json:"lifecycle"`
-	Resources          SandboxResources      `json:"resources"`
-	ID                 string                `json:"id"`
-	TenantRef          string                `json:"-"`
-	SubjectRef         string                `json:"-"`
-	EgressContext      *string               `json:"egressContext"`
-	Profile            string                `json:"profile"`
-	ProfileRevisionID  string                `json:"profileRevisionId"`
-	State              string                `json:"state"`
-	DesiredState       string                `json:"desiredState"`
-	Generation         int64                 `json:"generation"`
-	Workspace          Workspace             `json:"workspace"`
-	Instance           *Instance             `json:"instance,omitempty"`
-	Metadata           map[string]string     `json:"metadata"`
-	LastActivityAt     *time.Time            `json:"lastActivityAt,omitempty"`
-	Revision           int64                 `json:"revision"`
-	CreatedAt          time.Time             `json:"createdAt"`
-	UpdatedAt          time.Time             `json:"updatedAt"`
-	DeletedAt          *time.Time            `json:"deletedAt,omitempty"`
+	PendingActivationOperationID string                `json:"pendingActivationOperationId,omitempty"`
+	ResourceAccountKey           string                `json:"resourceAccountKey,omitempty"`
+	Image                        *PublicExecutionImage `json:"image,omitempty"`
+	Lifecycle                    LifecyclePolicy       `json:"lifecycle"`
+	Resources                    SandboxResources      `json:"resources"`
+	ID                           string                `json:"id"`
+	TenantRef                    string                `json:"-"`
+	SubjectRef                   string                `json:"-"`
+	EgressContext                *string               `json:"egressContext"`
+	Profile                      string                `json:"profile"`
+	ProfileRevisionID            string                `json:"profileRevisionId"`
+	State                        string                `json:"state"`
+	DesiredState                 string                `json:"desiredState"`
+	Generation                   int64                 `json:"generation"`
+	Workspace                    Workspace             `json:"workspace"`
+	Instance                     *Instance             `json:"instance,omitempty"`
+	Metadata                     map[string]string     `json:"metadata"`
+	LastActivityAt               *time.Time            `json:"lastActivityAt,omitempty"`
+	Revision                     int64                 `json:"revision"`
+	CreatedAt                    time.Time             `json:"createdAt"`
+	UpdatedAt                    time.Time             `json:"updatedAt"`
+	DeletedAt                    *time.Time            `json:"deletedAt,omitempty"`
 }
 
 // SandboxPage is one bounded stable Project Sandbox traversal page.

@@ -9,6 +9,7 @@ import (
 	"strconv"
 
 	"github.com/SecondStack-AI/SecondBox/internal/ports"
+	"github.com/SecondStack-AI/SecondBox/internal/store/rowlock"
 	"github.com/SecondStack-AI/SecondBox/pkg/contracts"
 	"github.com/jackc/pgx/v5"
 )
@@ -453,6 +454,7 @@ func runnerHomeComputeReservations(ctx context.Context, tx pgx.Tx, runnerID, bef
  LEFT JOIN secondbox.operations requested_operation ON requested_operation.id=$2
  WHERE s.desired_state='running' AND s.current_instance_id=''
  AND s.state IN ('creating','stopped','starting','failed') AND COALESCE(s.lifecycle_failure_class,'')=''
+ AND pending_operation.admission_sequence IS NULL
  AND w.mutation_kind IN ('create','clone','start','archive_restore') AND w.mutation_state='queued'
  AND ($2='' OR w.mutation_kind<>'start' OR
   (pending_operation.created_at,pending_operation.id)<(requested_operation.created_at,requested_operation.id))
@@ -460,7 +462,12 @@ func runnerHomeComputeReservations(ctx context.Context, tx pgx.Tx, runnerID, bef
   WHERE archive.workspace_id=w.id AND archive.target_runner_id=$1 AND archive.state IN ('restore_queued','restore_queued_sent')))`, runnerID, beforeOperationID).Scan(&pending.VCPUCount, &pending.MemoryBytes, &pending.Instances, &pending.Operations); err != nil {
 		return assigned, pending, err
 	}
-	return assigned, pending, nil
+	vcpu, memory, instances, operations, err := rowlock.RunnerWorkspaceCapacityGrants(ctx, tx, runnerID, beforeOperationID)
+	pending.VCPUCount += vcpu
+	pending.MemoryBytes += memory
+	pending.Instances += instances
+	pending.Operations += operations
+	return assigned, pending, err
 }
 
 func maxRunnerPlacementCapacity(left, right runnerCapacity) runnerCapacity {

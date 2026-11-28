@@ -78,10 +78,13 @@ func (store *PostgresControlPlaneStore) reconcileWorkspaceCapacityQueue(ctx cont
 	), heads AS (
 		SELECT DISTINCT ON (admission_pool) * FROM waiting
 		WHERE capacity_wait_deadline>statement_timestamp() ORDER BY admission_pool,admission_sequence
+	), expired AS (
+		SELECT * FROM waiting WHERE capacity_wait_deadline<=statement_timestamp()
+		ORDER BY admission_sequence LIMIT $1
 	)
 	SELECT id,sandbox_id,tenant_ref,subject_ref,admission_pool FROM (
-		SELECT * FROM heads UNION ALL SELECT * FROM waiting WHERE capacity_wait_deadline<=statement_timestamp()
-	) AS candidates ORDER BY admission_sequence LIMIT $1`, limit)
+		SELECT * FROM heads UNION ALL SELECT * FROM expired
+	) AS candidates ORDER BY admission_sequence`, limit)
 	if err != nil {
 		return err
 	}
@@ -98,12 +101,13 @@ func (store *PostgresControlPlaneStore) reconcileWorkspaceCapacityQueue(ctx cont
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	var failures []error
 	for _, candidate := range candidates {
 		if err := store.grantWorkspaceCapacity(ctx, candidate); err != nil {
-			return fmt.Errorf("SecondBox workspace capacity grant %s: %w", candidate.id, err)
+			failures = append(failures, fmt.Errorf("SecondBox workspace capacity grant %s: %w", candidate.id, err))
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 func (store *PostgresControlPlaneStore) grantWorkspaceCapacity(ctx context.Context, c workspaceCapacityCandidate) error {
@@ -152,7 +156,7 @@ func (store *PostgresControlPlaneStore) grantWorkspaceCapacity(ctx context.Conte
 	if !deadline.After(now) {
 		return finish("capacity_wait_expired", "workspace capacity wait expired before grant")
 	}
-	if older {
+	if older || locked.Workspace.Mutation.Kind == "archive" {
 		return nil
 	}
 	tenantQuota, subjectQuota, err := lockTenantAndSubjectQuotaForAdmission(ctx, tx, c.tenant, c.subject, now)
@@ -163,35 +167,22 @@ func (store *PostgresControlPlaneStore) grantWorkspaceCapacity(ctx context.Conte
 		return err
 	}
 	var spec contracts.ProfileRevisionSpec
-	var profileName, profileState string
+	var profileName string
 	var specJSON []byte
-	var egress *string
-	if err := tx.QueryRow(ctx, `SELECT r.spec_json,p.name,p.state,t.egress_context FROM secondbox.profile_revisions r
-		JOIN secondbox.profiles p ON p.name=r.profile_name JOIN secondbox.tenants t ON t.ref=$2 WHERE r.id=$1`,
-		locked.ProfileRevisionID, c.tenant).Scan(&specJSON, &profileName, &profileState, &egress); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT r.spec_json,r.profile_name FROM secondbox.profile_revisions r
+		WHERE r.id=$1`, locked.ProfileRevisionID).Scan(&specJSON, &profileName); err != nil {
 		return err
 	}
 	if err := json.Unmarshal(specJSON, &spec); err != nil {
 		return err
 	}
-	if (kind == "create" && profileState != contracts.ProfileStateEnabled) || spec.Pool != c.pool ||
-		(locked.EgressContext != nil && (egress == nil || *egress != *locked.EgressContext)) {
-		return finish("authorization_denied", "workspace Profile or egress context is no longer allowed")
+	if err := rowlock.AuthorizeWorkspaceCapacityActivation(ctx, tx, locked, c.id); errors.Is(err, ports.ErrAuthorizationDenied) {
+		return finish("authorization_denied", "workspace request authority is no longer active")
+	} else if err != nil {
+		return err
 	}
-	if principal.Kind == "service_account" {
-		var valid bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(
-			SELECT 1 FROM secondbox.application_authorities a JOIN secondbox.tenants t ON t.ref=a.tenant_ref
-			WHERE a.id=$1 AND a.tenant_ref=$2 AND a.subject_ref=$3 AND a.state='active'
-			AND (a.expires_at IS NULL OR a.expires_at>clock_timestamp())
-			AND a.scopes_json ? 'sandbox:lifecycle' AND t.allowed_application_scopes_json ? 'sandbox:lifecycle'
-			AND ($4<>'create' OR (a.profile_grants_json ? $5 AND t.allowed_profile_grants_json ? $5))
-		)`, principal.ID, c.tenant, c.subject, kind, profileName).Scan(&valid); err != nil {
-			return err
-		}
-		if !valid {
-			return finish("authorization_denied", "workspace request authority is no longer active")
-		}
+	if spec.Pool != c.pool {
+		return finish("authorization_denied", "workspace Profile no longer uses its admission pool")
 	}
 	deferWithReason := func(reason string) error {
 		if _, err := tx.Exec(ctx, `UPDATE secondbox.operations SET admission_wait_reason=$2 WHERE id=$1 AND admission_wait_reason<>$2`, c.id, reason); err != nil {
@@ -228,7 +219,12 @@ func (store *PostgresControlPlaneStore) grantWorkspaceCapacity(ctx context.Conte
 	}
 	placement := sandboxPlacementSpec(spec, locked.Resources)
 	var home string
-	if locked.Workspace.Mutation.Kind == "clone" {
+	if kind == "start" && locked.Workspace.State == "archived" {
+		if store.archiveTransfers == nil {
+			return deferWithReason("runner_capacity")
+		}
+		err = queueArchivedWorkspaceStartRestore(ctx, tx, locked, spec, now)
+	} else if locked.Workspace.Mutation.Kind == "clone" {
 		var snapshotID string
 		if err := tx.QueryRow(ctx, `SELECT storage_object_id FROM secondbox.lifecycle_effects WHERE id=$1`,
 			locked.Workspace.Mutation.EffectID).Scan(&snapshotID); err != nil {
@@ -245,7 +241,17 @@ func (store *PostgresControlPlaneStore) grantWorkspaceCapacity(ctx context.Conte
 			requiredEgressContext: locked.EgressContext,
 		})
 	}
-	if errors.Is(err, ports.ErrHomeRunnerUnavailable) || errors.Is(err, ports.ErrEgressContextUnavailable) {
+	if errors.Is(err, ports.ErrHomeRunnerUnavailable) || errors.Is(err, ports.ErrEgressContextUnavailable) ||
+		errors.Is(err, ports.ErrRelocationTargetUnavailable) {
+		if kind == "start" && locked.SandboxState == "stopped" && locked.Workspace.State == "ready" {
+			if _, enabled := store.archiveProfileIdleSeconds[profileName]; enabled && store.archiveTransfers != nil {
+				if err := queueResidentWorkspaceStartArchive(ctx, tx, locked, spec, now, &deadline, true); errors.Is(err, ports.ErrAuthorizationDenied) {
+					return finish("authorization_denied", "workspace request authority is no longer active")
+				} else if err != nil {
+					return err
+				}
+			}
+		}
 		return deferWithReason("runner_capacity")
 	}
 	if err != nil {
@@ -255,7 +261,15 @@ func (store *PostgresControlPlaneStore) grantWorkspaceCapacity(ctx context.Conte
 		return err
 	}
 	if !deadline.After(now) {
-		return finish("capacity_wait_expired", "workspace capacity wait expired before grant")
+		// A restore target may already have been staged in this transaction.
+		// Roll it back and let the next sweep expire the original intent.
+		return nil
+	}
+	if err := rowlock.AuthorizeWorkspaceCapacityActivation(ctx, tx, locked, c.id); errors.Is(err, ports.ErrAuthorizationDenied) {
+		// Roll back any staged restore. The next pass can fail the original intent.
+		return nil
+	} else if err != nil {
+		return err
 	}
 	if kind == "create" {
 		if err := bindUnhomedWorkspaceCreate(ctx, tx, locked, home, now); err != nil {
@@ -275,10 +289,10 @@ func (store *PostgresControlPlaneStore) grantWorkspaceCapacity(ctx context.Conte
 
 func failWorkspaceCapacityIntent(ctx context.Context, tx pgx.Tx, locked rowlock.SandboxWorkspace, id, kind, code, message string, now time.Time) error {
 	if kind == "create" {
-		if err := finishUnhomedWorkspaceCreate(ctx, tx, locked, "failed", code, message, now); err != nil {
+		if err := rowlock.FinishUnhomedWorkspaceCreate(ctx, tx, locked, "failed", code, message, now); err != nil {
 			return err
 		}
-	} else {
+	} else if locked.Workspace.Mutation.Kind == "start" {
 		if _, err := tx.Exec(ctx, `UPDATE secondbox.workspaces SET mutation_kind='',mutation_id='',mutation_effect_id='',
 			mutation_operation_id='',mutation_state='',mutation_expected_generation=NULL,mutation_target_generation=NULL,updated_at=$2 WHERE id=$1`, locked.WorkspaceID, now); err != nil {
 			return err

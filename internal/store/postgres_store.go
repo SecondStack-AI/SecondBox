@@ -1183,7 +1183,10 @@ const sandboxSelect = `
 	       instance.created_at,instance.updated_at,instance.ready_at,instance.guest_heartbeat_at,instance.stopped_at,instance.guest_features,
 	       instance.requested_image_reference,instance.resolved_image_digest,
 	       sandbox.execution_image_reference,sandbox.execution_image_digest,
- COALESCE(CASE WHEN secondbox.sandbox_quota_active(sandbox.state,sandbox.desired_state,sandbox.current_instance_id) THEN sandbox.resource_account_key END,'')
+ COALESCE(CASE WHEN secondbox.sandbox_quota_active(sandbox.state,sandbox.desired_state,sandbox.current_instance_id) THEN sandbox.resource_account_key END,''),
+ COALESCE((SELECT o.id FROM secondbox.operations o WHERE o.id=workspace.mutation_operation_id
+  AND o.admission_sequence IS NOT NULL AND o.state IN ('pending','running')
+  AND sandbox.current_instance_id=''),'')
 	FROM secondbox.sandboxes AS sandbox
 	JOIN secondbox.workspaces AS workspace ON workspace.id=sandbox.workspace_id
  JOIN secondbox.profile_revisions AS pinned_profile ON pinned_profile.id=sandbox.profile_revision_id
@@ -1214,7 +1217,7 @@ func scanSandbox(row rowScanner) (contracts.Sandbox, error) {
 		&instanceID, &instanceState, &guestLiveness, &terminationReason,
 		&instanceCreatedAt, &instanceUpdatedAt, &readyAt, &guestHeartbeatAt, &stoppedAt, &guestFeatures,
 		&requestedImageReference, &resolvedImageDigest,
-		&pinnedImage.RequestedReference, &pinnedImage.ResolvedDigest, &sandbox.ResourceAccountKey,
+		&pinnedImage.RequestedReference, &pinnedImage.ResolvedDigest, &sandbox.ResourceAccountKey, &sandbox.PendingActivationOperationID,
 	); err != nil {
 		return contracts.Sandbox{}, err
 	}

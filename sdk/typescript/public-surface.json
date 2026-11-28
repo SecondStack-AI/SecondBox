@@ -1017,6 +1017,7 @@
       "image",
       "instance",
       "lastActivityAt",
+      "pendingActivationOperationId",
       "resourceAccountKey"
     ]
   },

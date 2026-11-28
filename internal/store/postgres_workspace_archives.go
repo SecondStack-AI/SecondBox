@@ -288,6 +288,9 @@ func (store *PostgresControlPlaneStore) prepareArchivedWorkspaceStart(ctx contex
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err := rowlock.SandboxQuota(ctx, tx, sandboxID); err != nil {
+		return err
+	}
 	locked, err := rowlock.SandboxWorkspaceByID(ctx, tx, sandboxID)
 	if err != nil {
 		return err
@@ -299,8 +302,8 @@ func (store *PostgresControlPlaneStore) prepareArchivedWorkspaceStart(ctx contex
 	if err := tx.QueryRow(ctx, `SELECT capacity_wait_deadline FROM secondbox.operations WHERE id=$1`, locked.Workspace.Mutation.OperationID).Scan(&deadline); err != nil {
 		return err
 	}
-	if deadline != nil && !deadline.After(now) {
-		if _, err := tx.Exec(ctx, `UPDATE secondbox.operations SET state='failed',error_code='capacity_wait_expired',error_message='workspace restore capacity wait expired before placement',retryable=true,completed_at=$2,updated_at=$2 WHERE id=$1 AND state IN ('pending','running')`, locked.Workspace.Mutation.OperationID, now); err != nil {
+	finish := func(code, message string) error {
+		if _, err := tx.Exec(ctx, `UPDATE secondbox.operations SET state='failed',error_code=$3,error_message=$4,retryable=$3='capacity_wait_expired',completed_at=$2,updated_at=$2 WHERE id=$1 AND state IN ('pending','running')`, locked.Workspace.Mutation.OperationID, now, code, message); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE secondbox.workspaces SET mutation_kind='',mutation_id='',mutation_effect_id='',mutation_operation_id='',mutation_state='',mutation_expected_generation=NULL,mutation_target_generation=NULL,updated_at=$2 WHERE id=$1`, locked.WorkspaceID, now); err != nil {
@@ -311,13 +314,34 @@ func (store *PostgresControlPlaneStore) prepareArchivedWorkspaceStart(ctx contex
 		}
 		return tx.Commit(ctx)
 	}
-	var specJSON, descriptorJSON []byte
-	var key string
-	if err := tx.QueryRow(ctx, `SELECT revision.spec_json,workspace.archive_key,workspace.archive_descriptor_json FROM secondbox.profile_revisions revision,secondbox.workspaces workspace WHERE revision.id=$1 AND workspace.id=$2`, locked.ProfileRevisionID, locked.WorkspaceID).Scan(&specJSON, &key, &descriptorJSON); err != nil {
+	if deadline != nil && !deadline.After(now) {
+		return finish("capacity_wait_expired", "workspace restore capacity wait expired before placement")
+	}
+	if err := rowlock.AuthorizeWorkspaceCapacityActivation(ctx, tx, locked, locked.Workspace.Mutation.OperationID); errors.Is(err, ports.ErrAuthorizationDenied) {
+		return finish("authorization_denied", "workspace request authority is no longer active")
+	} else if err != nil {
+		return err
+	}
+	var specJSON []byte
+	if err := tx.QueryRow(ctx, `SELECT spec_json FROM secondbox.profile_revisions WHERE id=$1`, locked.ProfileRevisionID).Scan(&specJSON); err != nil {
 		return err
 	}
 	var spec contracts.ProfileRevisionSpec
 	if err := json.Unmarshal(specJSON, &spec); err != nil {
+		return err
+	}
+	if err := queueArchivedWorkspaceStartRestore(ctx, tx, locked, spec, now); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// queueArchivedWorkspaceStartRestore locks and reserves a compatible restore
+// target. FIFO callers grant the Operation in this same transaction.
+func queueArchivedWorkspaceStartRestore(ctx context.Context, tx pgx.Tx, locked rowlock.SandboxWorkspace, spec contracts.ProfileRevisionSpec, now time.Time) error {
+	var key string
+	var descriptorJSON []byte
+	if err := tx.QueryRow(ctx, `SELECT archive_key,archive_descriptor_json FROM secondbox.workspaces WHERE id=$1`, locked.WorkspaceID).Scan(&key, &descriptorJSON); err != nil {
 		return err
 	}
 	spec = sandboxPlacementSpec(spec, locked.Resources)
@@ -359,13 +383,13 @@ func (store *PostgresControlPlaneStore) prepareArchivedWorkspaceStart(ctx contex
 	if _, err := rand.Read(fence); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO secondbox.workspace_archives(id,operation_id,sandbox_id,workspace_id,source_runner_id,target_runner_id,generation,logical_capacity_bytes,archive_key,descriptor_json,state,command_id,fencing_token,created_at,updated_at) VALUES($1,$2,$3,$4,'',$5,$6,$7,$8,$9,'restore_queued',$1,$10,$11,$11)`, identifier, locked.Workspace.Mutation.OperationID, sandboxID, locked.WorkspaceID, target, locked.Generation, locked.Workspace.LogicalCapacityBytes, key, descriptorJSON, fence, now); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO secondbox.workspace_archives(id,operation_id,sandbox_id,workspace_id,source_runner_id,target_runner_id,generation,logical_capacity_bytes,archive_key,descriptor_json,state,command_id,fencing_token,created_at,updated_at) VALUES($1,$2,$3,$4,'',$5,$6,$7,$8,$9,'restore_queued',$1,$10,$11,$11)`, identifier, locked.Workspace.Mutation.OperationID, locked.SandboxID, locked.WorkspaceID, target, locked.Generation, locked.Workspace.LogicalCapacityBytes, key, descriptorJSON, fence, now); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE secondbox.workspaces SET state='restoring',mutation_kind='archive_restore',mutation_id=$2,mutation_effect_id=$2,mutation_state='queued',updated_at=$3 WHERE id=$1`, locked.WorkspaceID, identifier, now); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 func newWorkspaceArchiveID() (string, error) {
@@ -432,7 +456,7 @@ func (store *PostgresControlPlaneStore) placeUnhomedWorkspaceCreate(ctx context.
 			code = "create_cancelled"
 			message = "workspace creation was cancelled before placement"
 		}
-		if err := finishUnhomedWorkspaceCreate(ctx, tx, locked, state, code, message, now); err != nil {
+		if err := rowlock.FinishUnhomedWorkspaceCreate(ctx, tx, locked, state, code, message, now); err != nil {
 			return err
 		}
 		return tx.Commit(ctx)

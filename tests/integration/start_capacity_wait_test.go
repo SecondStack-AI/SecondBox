@@ -12,6 +12,7 @@ import (
 	runnerv1 "github.com/SecondStack-AI/SecondBox/gen/runner/v1"
 	"github.com/SecondStack-AI/SecondBox/internal/lifecycle"
 	"github.com/SecondStack-AI/SecondBox/internal/ports"
+	"github.com/SecondStack-AI/SecondBox/internal/subjectcleanup"
 	"github.com/SecondStack-AI/SecondBox/pkg/contracts"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -782,6 +783,10 @@ func TestQueuedSnapshotCloneWaitsForItsHomeRunner(t *testing.T) {
 	if err != nil || waiting.WorkspaceCapacityQueue == nil || waiting.WorkspaceCapacityQueue.Reason != "runner_capacity" || waiting.WorkspaceCapacityQueue.Ahead != 0 {
 		t.Fatalf("clone did not wait for its home Runner: %+v, %v", waiting, err)
 	}
+	fleet, err := fixture.store.ReadRunnerFleet(ctx, fixture.poolName, time.Now())
+	if err != nil || fleet.Demand.Instances != 0 {
+		t.Fatalf("pinned offline clone provoked fleet demand: %+v, %v", fleet.Demand, err)
+	}
 	setFixtureRunnerState(t, fixture, "ready")
 	if _, _, err := fixture.reconciler.RunOnce(ctx, time.Now(), ports.LifecycleWakeTriggerNotify); err != nil {
 		t.Fatal(err)
@@ -794,5 +799,253 @@ func TestQueuedSnapshotCloneWaitsForItsHomeRunner(t *testing.T) {
 	admitted, err := fixture.controlPlane.GetOperation(ctx, fixture.principal, clone.ID)
 	if err != nil || admitted.WorkspaceCapacityQueue != nil || admitted.Error != nil {
 		t.Fatalf("clone remains queued or failed: %+v, %v", admitted, err)
+	}
+}
+
+// Claiming with a batch size of one exercises the queue sweep independently
+// from the ordinary lifecycle claim limit.
+func (fixture *teardownFixture) reconcileWorkspaceCapacityQueue(t *testing.T) {
+	t.Helper()
+	if _, err := fixture.store.ClaimLifecycleBatch(t.Context(), "fifo-test", time.Now(), time.Minute, 1, ports.LifecycleWakeTriggerNotify); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkspaceCapacitySweepVisitsIndependentPoolsAndReportsScalableDemand(t *testing.T) {
+	blocked := newTeardownFixture(t)
+	available := newTeardownFixture(t)
+	setFixtureProfileInitialState(t, blocked, "running")
+	setFixtureProfileInitialState(t, available, "running")
+	setFixtureRunnerState(t, blocked, "offline")
+	deadline := time.Now().Add(time.Minute)
+	enqueue := func(fixture *teardownFixture) contracts.Operation {
+		t.Helper()
+		op, _, err := fixture.controlPlane.CreateSandboxOperation(t.Context(), fixture.principal, "queue-independent-pool", contracts.CreateSandboxRequest{
+			Profile: fixture.profileName, Image: testExecutionImage(), Metadata: map[string]string{},
+			CapacityWaitMilliseconds: 60_000, CapacityWaitNotAfter: &deadline,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return op
+	}
+	first := enqueue(blocked)
+	second := enqueue(available)
+	blocked.reconcileWorkspaceCapacityQueue(t)
+	for _, test := range []struct {
+		fixture *teardownFixture
+		op      contracts.Operation
+		queued  bool
+	}{{blocked, first, true}, {available, second, false}} {
+		current, err := test.fixture.controlPlane.GetOperation(t.Context(), test.fixture.principal, test.op.ID)
+		if err != nil || (current.WorkspaceCapacityQueue != nil) != test.queued {
+			t.Fatalf("operation %s in pool %s: %+v, %v", test.op.ID, test.fixture.poolName, current, err)
+		}
+		fleet, err := test.fixture.store.ReadRunnerFleet(t.Context(), test.fixture.poolName, time.Now())
+		if err != nil || (fleet.Demand.Instances == 1) != test.queued {
+			t.Fatalf("pool %s demand = %+v, %v", test.fixture.poolName, fleet.Demand, err)
+		}
+	}
+}
+
+func TestWorkspaceCapacityFleetExcludesAccountQuotaWait(t *testing.T) {
+	fixture := newTeardownFixture(t)
+	setFixtureProfileInitialState(t, fixture, "running")
+	account := contracts.ResourceAccount{Key: "human:fleet-quota", Limits: contracts.ResourceAccountLimits{
+		MaxActiveInstances: 1, MaxVCPUCount: contracts.Unlimited, MaxMemoryBytes: contracts.Unlimited,
+	}}
+	request := contracts.CreateSandboxRequest{
+		Profile: fixture.profileName, Image: testExecutionImage(), Metadata: map[string]string{}, ResourceAccount: &account,
+	}
+	first, _, err := fixture.controlPlane.CreateSandboxOperation(t.Context(), fixture.principal, "fleet-quota-held", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Minute)
+	request.CapacityWaitMilliseconds = 60_000
+	request.CapacityWaitNotAfter = &deadline
+	second, _, err := fixture.controlPlane.CreateSandboxOperation(t.Context(), fixture.principal, "fleet-quota-waiter", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.reconcileWorkspaceCapacityQueue(t)
+	waiting, err := fixture.controlPlane.GetOperation(t.Context(), fixture.principal, second.ID)
+	if err != nil || waiting.WorkspaceCapacityQueue == nil || waiting.WorkspaceCapacityQueue.Reason != "resource_account_quota" {
+		t.Fatalf("quota waiter: %+v, %v", waiting, err)
+	}
+	fleet, err := fixture.store.ReadRunnerFleet(t.Context(), fixture.poolName, time.Now())
+	if err != nil || fleet.Demand.Instances != 1 {
+		t.Fatalf("expected only legacy create %s in demand: %+v, %v", first.ID, fleet.Demand, err)
+	}
+}
+
+func TestWorkspaceCapacityRevocationAfterGrantPreventsFurtherWork(t *testing.T) {
+	for _, prepared := range []bool{false, true} {
+		t.Run(fmt.Sprintf("image_prepared=%t", prepared), func(t *testing.T) {
+			testWorkspaceCapacityRevocationAfterGrant(t, prepared)
+		})
+	}
+}
+
+func testWorkspaceCapacityRevocationAfterGrant(t *testing.T, prepared bool) {
+	fixture := newTeardownFixture(t)
+	setFixtureProfileInitialState(t, fixture, "running")
+	controller := contracts.Principal{Kind: contracts.AuthorityKindTenantController, ID: "fifo-revocation-controller", TenantRef: fixture.tenantRef}
+	if _, err := fixture.pool.Exec(t.Context(), `UPDATE secondbox.tenants SET allowed_profile_grants_json=allowed_profile_grants_json || jsonb_build_array($2::text) WHERE ref=$1`, fixture.tenantRef, fixture.profileName); err != nil {
+		t.Fatal(err)
+	}
+	credential, _, err := fixture.controlPlane.CreateApplicationAuthority(t.Context(), controller, "fifo-revocation-authority",
+		contracts.CreateApplicationAuthorityRequest{SubjectRef: fixture.subjectRef, Scopes: []string{"sandbox:lifecycle"},
+			ProfileGrants: []string{fixture.profileName}, Metadata: map[string]string{}, ExpiresAt: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	principal := contracts.Principal{Kind: "service_account", ID: credential.Authority.ID, TenantRef: fixture.tenantRef, SubjectRef: fixture.subjectRef}
+	deadline := time.Now().Add(time.Minute)
+	op, _, err := fixture.controlPlane.CreateSandboxOperation(t.Context(), principal, "revoke-after-grant", contracts.CreateSandboxRequest{
+		Profile: fixture.profileName, Image: testExecutionImage(), Metadata: map[string]string{},
+		CapacityWaitMilliseconds: 60_000, CapacityWaitNotAfter: &deadline,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.reconcileWorkspaceCapacityQueue(t)
+	grant, err := fixture.controlPlane.GetOperation(t.Context(), fixture.principal, op.ID)
+	if err != nil || grant.State != contracts.OperationStatePending || grant.WorkspaceCapacityQueue != nil {
+		t.Fatalf("create grant: %+v, %v", grant, err)
+	}
+	if prepared {
+		fixture.completeWorkspaceCreate(t, op.SandboxID, op.ID)
+		fixture.reconcileWithoutPreparation(t, op.SandboxID, time.Now())
+		if !completeTestImagePreparation(t, fixture.pool, op.SandboxID, time.Now()) {
+			t.Fatal("expected an authorized image preparation before revocation")
+		}
+	}
+	if _, _, err := fixture.controlPlane.RevokeApplicationAuthority(t.Context(), controller, principal.ID, "revoke-fifo-grant", credential.Authority.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if !prepared {
+		// The Workspace command was authorized at grant and its receipt may still commit.
+		fixture.completeWorkspaceCreate(t, op.SandboxID, op.ID)
+	}
+	fixture.reconcileWithoutPreparation(t, op.SandboxID, time.Now())
+	failed, err := fixture.store.GetOperation(t.Context(), fixture.tenantRef, fixture.subjectRef, op.ID)
+	if err != nil || failed.State != contracts.OperationStateFailed || failed.Error == nil || failed.Error.Code != "authorization_denied" {
+		t.Fatalf("revoked activation: %+v, %v", failed, err)
+	}
+	current, err := fixture.store.GetSandbox(t.Context(), fixture.tenantRef, fixture.subjectRef, op.SandboxID)
+	if err != nil || current.Workspace.State != "ready" || current.Instance != nil || current.DesiredState != "stopped" {
+		t.Fatalf("revocation should keep the Workspace and release compute: %+v, %v", current, err)
+	}
+	var issued bool
+	if err := fixture.pool.QueryRow(t.Context(), `SELECT EXISTS(SELECT 1 FROM secondbox.lifecycle_effects WHERE sandbox_id=$1 AND kind='prepare_image')`, op.SandboxID).Scan(&issued); err != nil || issued != prepared {
+		t.Fatalf("revoked activation authorized preparation: %t, %v", issued, err)
+	}
+}
+
+func TestWorkspaceCapacityGrantedCloneKeepsRunnerSlotAgainstLegacyStart(t *testing.T) {
+	fixture := newTeardownFixture(t)
+	ctx := t.Context()
+	source, stopped := createStoppedFixtureSandbox(t, fixture, "fifo-clone-reservation")
+	resident, residentStopped := createStoppedFixtureSandbox(t, fixture, "legacy-start")
+	snapshot, _, err := fixture.controlPlane.CreateSandboxSnapshot(ctx, fixture.principal, source, "fifo-clone-reservation-snapshot", stopped.Revision,
+		contracts.CreateSnapshotRequest{Name: "fifo-clone-reservation", Metadata: map[string]string{}})
+	if err != nil || snapshot.Snapshot == nil {
+		t.Fatalf("create source Snapshot: %+v, %v", snapshot, err)
+	}
+	fixture.recordLocalWorkspaceSuccess(t, fixture.pendingLocalWorkspaceCommand(t, source), uint64(stopped.Resources.WorkspaceBytes))
+	if _, err := fixture.pool.Exec(ctx, `UPDATE secondbox.runners SET capacity_json=jsonb_set(capacity_json,'{Instances}','1') WHERE id=$1`, fixture.runnerID); err != nil {
+		t.Fatal(err)
+	}
+	setFixtureProfileInitialState(t, fixture, "running")
+	deadline := time.Now().Add(time.Minute)
+	clone, _, err := fixture.controlPlane.CreateSandboxOperation(ctx, fixture.principal, "fifo-clone-reservation", contracts.CreateSandboxRequest{
+		Profile: fixture.profileName, SourceSnapshotID: snapshot.Snapshot.ID, Image: testExecutionImage(),
+		Metadata: map[string]string{}, CapacityWaitMilliseconds: 60_000, CapacityWaitNotAfter: &deadline,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.reconcileWorkspaceCapacityQueue(t)
+	command := fixture.pendingLocalWorkspaceCommand(t, clone.SandboxID)
+	legacy, _, err := fixture.controlPlane.StartSandboxOperation(ctx, fixture.principal, resident, "legacy-start-after-grant", residentStopped.Revision,
+		contracts.StartSandboxRequest{Image: testExecutionImage(), CapacityWaitMilliseconds: 60_000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.runLifecycle(t, resident, lifecycle.ActionStartInstance)
+	current, err := fixture.controlPlane.GetSandbox(ctx, fixture.principal, resident)
+	if err != nil || current.Instance != nil {
+		t.Fatalf("legacy start %s took the granted clone slot: %+v, %v", legacy.ID, current, err)
+	}
+	fixture.recordLocalWorkspaceSuccess(t, command, command.LogicalCapacityBytes)
+	fixture.runLifecycle(t, clone.SandboxID, lifecycle.ActionStartInstance)
+	if assignment := fixture.pendingCommand(t, clone.SandboxID, "assignment").GetAssignment(); assignment.Correlation.OperationId != clone.ID {
+		t.Fatalf("clone slot assigned to another operation: %+v", assignment.Correlation)
+	}
+}
+
+func TestSubjectCleanupWithdrawsQueuedCloneBeforeDeletingSnapshot(t *testing.T) {
+	fixture := newTeardownFixture(t)
+	ctx := t.Context()
+	source, stopped := createStoppedFixtureSandbox(t, fixture, "fifo-cleanup-source")
+	snapshot, _, err := fixture.controlPlane.CreateSandboxSnapshot(ctx, fixture.principal, source, "fifo-cleanup-snapshot", stopped.Revision,
+		contracts.CreateSnapshotRequest{Name: "fifo-cleanup-snapshot", Metadata: map[string]string{}})
+	if err != nil || snapshot.Snapshot == nil {
+		t.Fatalf("create source Snapshot: %+v, %v", snapshot, err)
+	}
+	fixture.recordLocalWorkspaceSuccess(t, fixture.pendingLocalWorkspaceCommand(t, source), uint64(stopped.Resources.WorkspaceBytes))
+	setFixtureRunnerState(t, fixture, "offline")
+	setFixtureProfileInitialState(t, fixture, "running")
+	deadline := time.Now().Add(time.Minute)
+	clone, _, err := fixture.controlPlane.CreateSandboxOperation(ctx, fixture.principal, "fifo-cleanup-clone", contracts.CreateSandboxRequest{
+		Profile: fixture.profileName, SourceSnapshotID: snapshot.Snapshot.ID, Image: testExecutionImage(),
+		Metadata: map[string]string{}, CapacityWaitMilliseconds: 60_000, CapacityWaitNotAfter: &deadline,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller := contracts.Principal{Kind: "tenant_controller", ID: "fifo-cleanup-controller", TenantRef: fixture.tenantRef}
+	subject, err := fixture.controlPlane.GetSubject(ctx, controller, fixture.subjectRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed, _, err := fixture.controlPlane.CloseSubject(ctx, controller, fixture.subjectRef, "fifo-cleanup-close", subject.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup, _, err := fixture.controlPlane.CleanupSubject(ctx, controller, fixture.subjectRef, "fifo-cleanup", closed.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := subjectcleanup.NewWorker(ctx, integrationDatabaseURL, teardownSessionCanceller{}, "fifo-cleanup-worker", time.Minute, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.Close()
+	for attempt := range 2 {
+		if found, err := worker.RunOnce(ctx, time.Now().Add(time.Duration(attempt)*time.Second)); err != nil || !found {
+			t.Fatalf("cleanup %s pass %d: found=%t, %v", cleanup.ID, attempt, found, err)
+		}
+	}
+	cancelled, err := fixture.store.GetOperation(ctx, fixture.tenantRef, fixture.subjectRef, clone.ID)
+	if err != nil || cancelled.State != contracts.OperationStateCancelled || cancelled.WorkspaceCapacityQueue != nil {
+		t.Fatalf("cleanup left the clone queued: %+v, %v", cancelled, err)
+	}
+	var state, mutation string
+	var pinned bool
+	if err := fixture.pool.QueryRow(ctx, `SELECT w.state,w.mutation_kind,
+		EXISTS(SELECT 1 FROM secondbox.lifecycle_effects e WHERE e.sandbox_id=w.sandbox_id AND e.kind='clone' AND e.state='queued')
+		FROM secondbox.workspaces w WHERE w.sandbox_id=$1`, clone.SandboxID).Scan(&state, &mutation, &pinned); err != nil || state != "deleted" || mutation != "" || pinned {
+		t.Fatalf("unplaced Workspace remained live: state=%s mutation=%s pinned=%t, %v", state, mutation, pinned, err)
+	}
+	setFixtureRunnerState(t, fixture, "ready")
+	found, err := fixture.store.QueueExpiredSnapshotDelete(ctx, ports.SnapshotRetentionInput{
+		Now: time.Now().Add(3 * time.Second), OperationID: newFixtureID("op"), EffectID: newFixtureID("effect"),
+		CommandID: newFixtureID("command"), RequestID: newFixtureID("req"),
+		FencingToken: []byte("01234567890123456789012345678901"),
+	})
+	if err != nil || !found {
+		t.Fatalf("cleanup could not delete the former clone source: found=%t, %v", found, err)
 	}
 }

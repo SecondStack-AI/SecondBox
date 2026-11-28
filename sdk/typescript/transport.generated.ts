@@ -886,6 +886,7 @@ export interface Sandbox {
   readonly lastActivityAt?: Timestamp;
   readonly lifecycle: LifecyclePolicy;
   readonly metadata: Metadata;
+  readonly pendingActivationOperationId?: string;
   readonly profile: ProfileName;
   readonly profileRevisionId: OpaqueID;
   readonly resourceAccountKey?: string;

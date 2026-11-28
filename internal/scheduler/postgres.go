@@ -254,6 +254,18 @@ func (store *PostgresStore) scheduleOnce(
 	); err != nil {
 		return DurableAssignment{}, false, fmt.Errorf("SecondBox scheduler Sandbox lock: %w", err)
 	}
+	operationID := request.AssignmentCommand.GetCorrelation().GetOperationId()
+	var fifoActivation bool
+	if operationID != "" {
+		var err error
+		fifoActivation, err = rowlock.IsWorkspaceCapacityActivation(ctx, tx, operationID)
+		if err != nil {
+			return DurableAssignment{}, false, err
+		}
+		if fifoActivation {
+			increases = rowlock.AlwaysQuotaLedger
+		}
+	}
 	locked, err := rowlock.SandboxWorkspaceForTransition(ctx, tx, request.SandboxID, increases)
 	if errors.Is(err, rowlock.ErrQuotaLedgerRequired) {
 		return DurableAssignment{}, false, err
@@ -322,6 +334,11 @@ func (store *PostgresStore) scheduleOnce(
 	if err != nil {
 		return DurableAssignment{}, false, err
 	}
+	if fifoActivation {
+		if err := rowlock.AuthorizeWorkspaceCapacityActivation(ctx, tx, locked, operationID); err != nil {
+			return DurableAssignment{}, false, err
+		}
+	}
 	runners, err := lockHomeRunner(ctx, tx, request.Requirements.PoolName, homeRunnerID)
 	if err != nil {
 		return DurableAssignment{}, false, err
@@ -329,6 +346,17 @@ func (store *PostgresStore) scheduleOnce(
 	timing.candidatesLockedAt, err = store.observeAtOrAfter(timing.assignmentCheckedAt)
 	if err != nil {
 		return DurableAssignment{}, false, err
+	}
+	var assignedCapacity Capacity
+	if len(runners) != 0 {
+		assignedCapacity = runners[0].Reserved
+		vcpu, memory, instances, operations, err := rowlock.RunnerWorkspaceCapacityGrants(ctx, tx, homeRunnerID, operationID)
+		if err != nil {
+			return DurableAssignment{}, false, err
+		}
+		runners[0].Reserved = addCapacity(assignedCapacity, Capacity{
+			VCPUCount: vcpu, MemoryBytes: memory, Instances: instances, Operations: operations,
+		})
 	}
 	selected, err := SelectHomeRunner(
 		homeRunnerID, request.Requirements, runners,
@@ -371,7 +399,7 @@ func (store *PostgresStore) scheduleOnce(
 	if err != nil {
 		return DurableAssignment{}, false, fmt.Errorf("SecondBox scheduler Assignment command encoding: %w", err)
 	}
-	reserved := addCapacity(selected.Reserved, request.Requirements.Capacity)
+	reserved := addCapacity(assignedCapacity, request.Requirements.Capacity)
 	reservedJSON, err := encodeCapacity(reserved)
 	if err != nil {
 		return DurableAssignment{}, false, err
@@ -393,6 +421,13 @@ func (store *PostgresStore) scheduleOnce(
 	// already committed shows as the desired state it returned.
 	if request.CapacityWaitDeadline != nil && locked.DesiredState != contracts.SandboxDesiredStateRunning {
 		return DurableAssignment{}, false, ErrProfileRevisionMismatch
+	}
+	// The policy rows were locked before the Runner. Recheck timestamp-based
+	// authority expiry in case the Runner lock took time.
+	if fifoActivation {
+		if err := rowlock.AuthorizeWorkspaceCapacityActivation(ctx, tx, locked, operationID); err != nil {
+			return DurableAssignment{}, false, err
+		}
 	}
 	assignment := DurableAssignment{
 		ID: request.AssignmentID, SandboxID: request.SandboxID, InstanceID: request.InstanceID,

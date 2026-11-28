@@ -11,6 +11,7 @@ import (
 	"time"
 
 	runnerv1 "github.com/SecondStack-AI/SecondBox/gen/runner/v1"
+	"github.com/SecondStack-AI/SecondBox/internal/imagepreparation"
 	"github.com/SecondStack-AI/SecondBox/internal/ports"
 	"github.com/SecondStack-AI/SecondBox/internal/scheduler"
 	"github.com/SecondStack-AI/SecondBox/internal/store/lifecycleprojection"
@@ -481,6 +482,9 @@ func (broker *PostgresEffectBroker) scheduleAndStart(
 		var prepared bool
 		assets, selectedReference, prepared, err = broker.prepareStartImage(ctx, claim, plan, now.UTC())
 		if err != nil {
+			if errors.Is(err, ports.ErrAuthorizationDenied) {
+				return broker.failStartPreparation(ctx, claim, plan, err, now.UTC(), "authorization_denied", "Workspace request authority is no longer active")
+			}
 			if errors.Is(err, ports.ErrRevisionConflict) || errors.Is(err, ports.ErrWorkspaceMutation) {
 				return err
 			}
@@ -587,6 +591,9 @@ func (broker *PostgresEffectBroker) scheduleAndStart(
 		LifecycleClaimOwner: claim.WorkerID,
 	})
 	if err != nil {
+		if errors.Is(err, ports.ErrAuthorizationDenied) {
+			return broker.failStartPreparation(ctx, claim, plan, err, now.UTC(), "authorization_denied", "Workspace request authority is no longer active")
+		}
 		if errors.Is(err, scheduler.ErrProfileRevisionMismatch) {
 			return ports.ErrRevisionConflict
 		}
@@ -705,6 +712,9 @@ func (broker *PostgresEffectBroker) failStartPreparation(ctx context.Context, cl
 		locked.CurrentInstanceID != "" || locked.ReconcileOwner != claim.WorkerID {
 		return ports.ErrRevisionConflict
 	}
+	if _, err := imagepreparation.CancelSandboxPreparations(ctx, tx, claim.SandboxID, now); err != nil {
+		return err
+	}
 	if locked.Workspace.Mutation.State != "" {
 		if locked.Workspace.Mutation.Kind != "start" ||
 			locked.Workspace.Mutation.ExpectedGeneration != plan.generation {
@@ -724,13 +734,13 @@ func (broker *PostgresEffectBroker) failStartPreparation(ctx context.Context, cl
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE secondbox.sandboxes
-		SET state='failed',lifecycle_action='fail',
+		SET state='failed',desired_state=CASE WHEN $4='authorization_denied' THEN 'stopped' ELSE desired_state END,lifecycle_action='fail',
 		    lifecycle_termination_reason='startup_failed',
 		    lifecycle_failure_class='compatibility',
 		    lifecycle_failure_message=$2,next_reconcile_at=NULL,
 		    reconcile_owner='',reconcile_claim_expires_at=NULL,
 		    revision=revision+1,updated_at=$3
-		WHERE id=$1`, claim.SandboxID, safeMessage, now,
+		WHERE id=$1`, claim.SandboxID, safeMessage, now, errorCode,
 	); err != nil {
 		return fmt.Errorf("SecondBox lifecycle invalid Profile Sandbox failure failed: %w", err)
 	}

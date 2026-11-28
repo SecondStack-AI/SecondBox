@@ -309,7 +309,7 @@ func (store *PostgresControlPlaneStore) SetSandboxDesiredState(
 		if kind == "delete" {
 			state = "deleted"
 		}
-		if err := finishUnhomedWorkspaceCreate(ctx, tx, locked, state, "create_cancelled", "workspace creation was cancelled before placement", input.Now); err != nil {
+		if err := rowlock.FinishUnhomedWorkspaceCreate(ctx, tx, locked, state, "create_cancelled", "workspace creation was cancelled before placement", input.Now); err != nil {
 			return contracts.Operation{}, err
 		}
 	} else if _, err := tx.Exec(ctx, `

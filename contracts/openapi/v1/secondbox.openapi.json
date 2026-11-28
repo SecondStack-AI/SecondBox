@@ -9103,6 +9103,10 @@
           "lifecycle": {
             "$ref": "#/components/schemas/LifecyclePolicy"
           },
+          "pendingActivationOperationId": {
+            "type": "string",
+            "description": "The active bounded create or start Operation to observe before first Instance assignment."
+          },
           "resourceAccountKey": {
             "type": "string",
             "minLength": 1,
