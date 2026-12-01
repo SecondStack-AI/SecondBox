@@ -206,6 +206,24 @@ func TestLoadGVisorCompositionRequiresCompleteEnvironment(t *testing.T) {
 		composition.ExecutionImageFetcherSocket != complete["SECONDBOX_RUNNER_IMAGE_FETCHER_SOCKET"] {
 		t.Fatalf("gVisor composition = %#v templateBytes=%d", composition, templateBytes)
 	}
+	t.Run("runner memory reserve", func(t *testing.T) {
+		t.Setenv("SECONDBOX_GVISOR_RUNNER_MEMORY_RESERVE_BYTES", "")
+		composition, _, err := loadGVisorComposition()
+		if err != nil || composition.RunnerMemoryReserveBytes != DefaultGVisorRunnerMemoryReserveBytes {
+			t.Fatalf("default runner memory reserve = %#v, %v", composition.RunnerMemoryReserveBytes, err)
+		}
+		t.Setenv("SECONDBOX_GVISOR_RUNNER_MEMORY_RESERVE_BYTES", "1073741824")
+		composition, _, err = loadGVisorComposition()
+		if err != nil || composition.RunnerMemoryReserveBytes != 1<<30 {
+			t.Fatalf("overridden runner memory reserve = %#v, %v", composition.RunnerMemoryReserveBytes, err)
+		}
+		for _, invalid := range []string{"0", "-1", "512Mi"} {
+			t.Setenv("SECONDBOX_GVISOR_RUNNER_MEMORY_RESERVE_BYTES", invalid)
+			if _, _, err := loadGVisorComposition(); err == nil {
+				t.Fatalf("invalid runner memory reserve %q was accepted", invalid)
+			}
+		}
+	})
 	t.Run("network profile", func(t *testing.T) {
 		t.Setenv("SECONDBOX_GVISOR_NETWORK_PROFILE", "1")
 		composition, _, err := loadGVisorComposition()

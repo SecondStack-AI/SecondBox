@@ -42,17 +42,17 @@ func (backend *AssignmentBackend) probePlatform(ctx context.Context) error {
 	if err := probeLoopAllocation(backend.config.RuntimeDir); err != nil {
 		return fmt.Errorf("SecondBox gVisor loop devices are unavailable: %w", err)
 	}
-	if err := probeCgroupControls(backend.config.NetworkProfile); err != nil {
+	if err := probeCgroupControls(backend.config.NetworkProfile, backend.config.RunnerMemoryReserveBytes); err != nil {
 		return fmt.Errorf("SecondBox gVisor cgroup resource controls: %w", err)
 	}
 	return nil
 }
 
-// probeCgroupControls proves a sandbox cgroup can actually be created with
-// writable CPU and memory controls before ResourceLimitsReady is advertised:
-// an unprepared host would otherwise register successfully and then fail
-// every assignment at launch.
-func probeCgroupControls(profile uint32) error {
+// probeCgroupControls asserts the sandbox branch containment and proves a
+// sandbox cgroup can actually be created with every control a launch writes
+// before ResourceLimitsReady is advertised: an unprepared host would
+// otherwise register successfully and then fail every assignment at launch.
+func probeCgroupControls(profile uint32, runnerMemoryReserveBytes uint64) error {
 	base := filepath.Join("/sys/fs/cgroup", sandboxCgroupParent())
 	branch := filepath.Join(base, sandboxCgroupDirectory(profile))
 	probe := filepath.Join(branch, "readiness-probe")
@@ -68,14 +68,19 @@ func probeCgroupControls(profile uint32) error {
 			return fmt.Errorf("enable cpu, memory, and pids controllers on %s: %w", ancestor, err)
 		}
 	}
+	if err := assertProfileBranchLimits(profile, runnerMemoryReserveBytes); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(probe, 0o755); err != nil {
 		return fmt.Errorf("create probe cgroup: %w", err)
 	}
 	defer func() { _ = os.Remove(probe) }()
 	for control, value := range map[string]string{
-		"cpu.max":    "max 100000",
-		"memory.max": "max",
-		"pids.max":   "max",
+		"cpu.max":          "max 100000",
+		"memory.max":       "max",
+		"memory.swap.max":  "0",
+		"memory.oom.group": "1",
+		"pids.max":         "max",
 	} {
 		if err := os.WriteFile(filepath.Join(probe, control), []byte(value+"\n"), 0o644); err != nil {
 			return fmt.Errorf("write probe %s: %w", control, err)

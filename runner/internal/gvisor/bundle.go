@@ -73,9 +73,10 @@ type ociNamespace struct {
 }
 
 type ociResources struct {
-	CPU    *ociCPU    `json:"cpu,omitempty"`
-	Memory *ociMemory `json:"memory,omitempty"`
-	Pids   *ociPids   `json:"pids,omitempty"`
+	CPU     *ociCPU           `json:"cpu,omitempty"`
+	Memory  *ociMemory        `json:"memory,omitempty"`
+	Pids    *ociPids          `json:"pids,omitempty"`
+	Unified map[string]string `json:"unified,omitempty"`
 }
 
 type ociPids struct {
@@ -87,8 +88,11 @@ type ociCPU struct {
 	Period uint64 `json:"period,omitempty"`
 }
 
+// ociMemory.Swap is the OCI memory+swap total; runsc writes
+// memory.swap.max as Swap minus Limit, so equal values disable swap.
 type ociMemory struct {
 	Limit int64 `json:"limit,omitempty"`
+	Swap  int64 `json:"swap,omitempty"`
 }
 
 // instanceBundle is everything one Instance's bundle needs beyond the
@@ -155,8 +159,8 @@ func sandboxCgroupDirectory(profile uint32) string {
 	return fmt.Sprintf("secondbox-gvisor-p%d", profile)
 }
 
-// instanceCgroupPath names the per-Instance cgroup relative to the cgroup
-// filesystem root; launch and teardown must agree on it. The component is a
+// instanceCgroupPath names the runner-owned per-Instance cgroup relative to
+// the cgroup filesystem root; launch and teardown must agree on it. The component is a
 // fixed-length digest of the Instance ID, never the ID itself, so no
 // identifier shape - path separators, dot components, or overlong names -
 // can address anything outside the runner-owned subtree.
@@ -303,8 +307,13 @@ func writeInstanceBundle(bundle instanceBundle) error {
 					Quota:  int64(bundle.VCPUCount) * cgroupCPUPeriodMicros,
 					Period: cgroupCPUPeriodMicros,
 				},
-				Memory: &ociMemory{Limit: int64(bundle.MemoryBytes)},
+				Memory: &ociMemory{Limit: int64(bundle.MemoryBytes), Swap: int64(bundle.MemoryBytes)},
 				Pids:   &ociPids{Limit: instancePidCeiling(bundle.VCPUCount)},
+				// gVisor has no guest OOM killer: a host OOM kill of one
+				// sandbox process (sentry, gofer, or systrap stub) leaves a
+				// broken sandbox that still reports ready. Group kill ends
+				// the whole sandbox so the exit is observed and classified.
+				Unified: map[string]string{"memory.oom.group": "1"},
 			},
 		},
 	}

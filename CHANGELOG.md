@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed
+
+- gVisor Runners keep sandbox memory overruns inside their sandbox branch. Under a host slice cap or Kubernetes pod limit, the Runner limits the branch to that limit minus a 512 MiB Runner reserve, so OOM no longer kills the Runner and restarts every sandbox.
+- gVisor Instances no longer swap past their Profile memory. An OOM kill now ends the whole sandbox, which is reported as `resource_exhaustion` and restarted. Previously a partial kill could leave a sandbox that reported ready while its commands hung.
+
+### Upgrade notes
+
+- gVisor hosts must account swap in cgroups (`memory.swap.max` present); readiness now fails without it. A guest process that exceeds the Profile memory now restarts its sandbox. Set Kubernetes pod memory limits to the sandbox budget plus the Runner reserve (`SECONDBOX_GVISOR_RUNNER_MEMORY_RESERVE_BYTES`, default 536870912).
+
 ## 0.35.0 - 2026-11-28
 
 SecondBox now queues bounded workspace starts and running creates in arrival

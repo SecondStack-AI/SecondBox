@@ -76,6 +76,9 @@ type activeAssignment struct {
 	computeCode    string
 	waitErr        error
 	evidenceErr    error
+	// oomKillBaseline is the Instance oom_kill counter at accepted
+	// readiness; nil when it could not be read.
+	oomKillBaseline *uint64
 }
 
 // supervisorExitError reports the reaped supervisor's exit result without
@@ -835,10 +838,17 @@ func (backend *AssignmentBackend) launchInstance(
 		ToolchainDigest:      identity.toolchainDigest,
 		VCPUCount:            assignment.Requirements.VcpuCount,
 		MemoryBytes:          assignment.Requirements.MemoryBytes,
-		CgroupsPath:          instanceCgroupPath(backend.config.NetworkProfile, assignment.Fence.InstanceId),
+		CgroupsPath:          instanceRunscCgroupPath(backend.config.NetworkProfile, assignment.Fence.InstanceId),
 		NetworkNamespacePath: network.namespacePath(),
 		ResolvConfPath:       resolvConfPath,
 	}); err != nil {
+		return nil, errors.Join(err, os.RemoveAll(instanceDir))
+	}
+	if err := assertProfileBranchLimits(backend.config.NetworkProfile, backend.config.RunnerMemoryReserveBytes); err != nil {
+		return nil, errors.Join(err, os.RemoveAll(instanceDir))
+	}
+	// The caller's network cleanup removes this cgroup when launch fails.
+	if err := createInstanceCgroup(backend.config.NetworkProfile, assignment.Fence.InstanceId); err != nil {
 		return nil, errors.Join(err, os.RemoveAll(instanceDir))
 	}
 	handles, err := StartMountSupervisor(backend.config.SelfExecutable, MountSupervisorPlan{
@@ -1089,11 +1099,18 @@ func (backend *AssignmentBackend) teardownInstanceNetwork(instanceID string, net
 const supervisorStopBound = 15 * time.Second
 
 func (backend *AssignmentBackend) MarkAssignmentReady(fence *runnerprotocol.AssignmentFence) error {
+	var baseline *uint64
+	if counter, err := readInstanceOOMKillCounter(backend.config.NetworkProfile, fence.GetInstanceId()); err == nil {
+		baseline = &counter
+	}
 	backend.mu.Lock()
 	active, exists := backend.assignments[fence.GetAssignmentId()]
 	if !exists || active.handles == nil || !sameFence(active.fence, fence) || active.fenced {
 		backend.mu.Unlock()
 		return fmt.Errorf("SecondBox gVisor ready assignment fence is stale")
+	}
+	if !active.readyPublished {
+		active.oomKillBaseline = baseline
 	}
 	active.readyPublished = true
 	// A supervisor that already exited before readiness left its termination
@@ -1131,16 +1148,22 @@ func (backend *AssignmentBackend) observeExit(active *activeAssignment) {
 }
 
 // publishSupervisorExit emits the unexpected-exit evidence and terminal for
-// an assignment whose terminalSent flag the caller has already claimed.
+// an assignment whose terminalSent flag the caller has already claimed. The
+// Instance cgroup still exists here: only fencing or start-failure teardown
+// removes it.
 func (backend *AssignmentBackend) publishSupervisorExit(active *activeAssignment) {
 	awaitStatusDrain(active)
+	var observed *uint64
+	if counter, err := readInstanceOOMKillCounter(backend.config.NetworkProfile, active.fence.InstanceId); err == nil {
+		observed = &counter
+	}
 	backend.mu.Lock()
 	terminal := runnercontrol.BackendInstanceTerminal{
 		Fence:          cloneFence(active.fence),
 		Correlation:    proto.Clone(active.correlation).(*runnerprotocol.Correlation),
-		Reason:         runnerprotocol.InstanceObservedTerminationReason_INSTANCE_OBSERVED_TERMINATION_REASON_INTERNAL_FAILURE,
+		Reason:         classifySupervisorExit(active.oomKillBaseline, observed),
 		ObservedAt:     time.Now().UTC(),
-		EvidenceDigest: supervisorTerminalDigest(active),
+		EvidenceDigest: supervisorTerminalDigest(active, observed),
 	}
 	backend.mu.Unlock()
 	evidenceErr := backend.emitLifecycle(context.Background(), active, "unexpected_exit", "control:terminal", "failed", "supervisor_exit")
@@ -1420,11 +1443,14 @@ func fenceDigest(fence *runnerprotocol.AssignmentFence) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
-func supervisorTerminalDigest(active *activeAssignment) string {
+func supervisorTerminalDigest(active *activeAssignment, observedOOMKills *uint64) string {
 	active.exitMu.Lock()
 	outcome, code := active.computeOutcome, active.computeCode
 	active.exitMu.Unlock()
-	value := fmt.Sprintf("%s\x00%s\x00%s", active.backendRef, outcome, code)
+	value := strings.Join([]string{
+		active.backendRef, outcome, code,
+		formatOOMKillCounter(active.oomKillBaseline), formatOOMKillCounter(observedOOMKills),
+	}, "\x00")
 	sum := sha256.Sum256([]byte(value))
 	return "sha256:" + hex.EncodeToString(sum[:])
 }

@@ -44,6 +44,7 @@ func newGVisorAssignmentBackend(
 		StorageRecoveryPercent:         settings.StorageRecoveryPercent,
 		StorageWarningPercent:          settings.StorageWarningPercent,
 		StorageDenyPercent:             settings.StorageDenyPercent,
+		RunnerMemoryReserveBytes:       settings.RunnerMemoryReserveBytes,
 		NetworkProfile:                 settings.NetworkProfile,
 		NetworkPolicy:                  settings.NetworkPolicy,
 		WorkspaceStore:                 workspaceStore,

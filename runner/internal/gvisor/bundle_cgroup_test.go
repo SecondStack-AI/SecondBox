@@ -44,6 +44,9 @@ func TestSandboxCgroupDirectoryScopesByProfile(t *testing.T) {
 	if instanceCgroupPath(0, "instance-a") == instanceCgroupPath(1, "instance-a") {
 		t.Fatal("instance cgroup paths must differ across profiles")
 	}
+	if filepath.Dir(instanceRunscCgroupPath(0, "instance-a")) != instanceCgroupPath(0, "instance-a") {
+		t.Fatal("runsc must nest below the runner-owned Instance cgroup")
+	}
 }
 
 // TestRemoveCgroupDirectoryClearsDiscoveredNamesLiterally proves reconcile
@@ -65,8 +68,10 @@ func TestRemoveCgroupDirectoryClearsDiscoveredNamesLiterally(t *testing.T) {
 }
 
 // TestInstanceBundleRendersPidCeiling proves every Instance spec carries the
-// backend-owned host PID ceiling: without it a guest fork bomb could exhaust
-// the pod or host process budget while ResourceLimitsReady is advertised.
+// backend-owned host PID ceiling, without which a guest fork bomb could
+// exhaust the pod or host process budget, plus the swap bound and group OOM
+// kill that keep a memory overrun from leaking into swap or leaving a
+// half-killed sandbox.
 func TestInstanceBundleRendersPidCeiling(t *testing.T) {
 	dir := t.TempDir()
 	bundle := instanceBundle{
@@ -91,6 +96,11 @@ func TestInstanceBundleRendersPidCeiling(t *testing.T) {
 				Pids *struct {
 					Limit int64 `json:"limit"`
 				} `json:"pids"`
+				Memory *struct {
+					Limit int64 `json:"limit"`
+					Swap  int64 `json:"swap"`
+				} `json:"memory"`
+				Unified map[string]string `json:"unified"`
 			} `json:"resources"`
 		} `json:"linux"`
 	}
@@ -99,6 +109,13 @@ func TestInstanceBundleRendersPidCeiling(t *testing.T) {
 	}
 	if decoded.Linux.Resources.Pids == nil || decoded.Linux.Resources.Pids.Limit != instancePidCeiling(4) {
 		t.Fatalf("rendered pids limit = %+v, want %d", decoded.Linux.Resources.Pids, instancePidCeiling(4))
+	}
+	// Equal memory and memory+swap totals make runsc write memory.swap.max=0.
+	if memory := decoded.Linux.Resources.Memory; memory == nil || memory.Limit != 1<<30 || memory.Swap != 1<<30 {
+		t.Fatalf("rendered memory = %+v", memory)
+	}
+	if decoded.Linux.Resources.Unified["memory.oom.group"] != "1" {
+		t.Fatalf("rendered unified resources = %v", decoded.Linux.Resources.Unified)
 	}
 }
 

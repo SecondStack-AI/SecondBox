@@ -39,10 +39,42 @@ unchanged.
 
 The host must run the unified cgroup v2 hierarchy with the `cpu`, `memory`, and `pids`
 controllers enabled on the runner's branch, and the runner's service identity must be able to
-create sandbox cgroups there with writable `cpu.max` and `memory.max` controls (under systemd,
-run the runner with `Delegate=yes` or as root). Readiness proves this by creating and removing
-a disposable sandbox cgroup with those controls on every pass; a host without delegated,
-writable controllers stays permanently unready.
+create sandbox cgroups there with writable `cpu.max`, `memory.max`, `memory.swap.max`, and
+`memory.oom.group` controls (under systemd, run the runner with `Delegate=yes` or as root). The
+kernel must account swap in cgroups (`memory.swap.max` present). Readiness proves this by
+creating and removing a disposable sandbox cgroup with those controls when the runner registers;
+a host without delegated, writable controllers stays permanently unready.
+
+### Memory containment
+
+The runner nests every Instance under its branch `secondbox-gvisor-p<N>`, a sibling of the
+runner's own cgroup. When the runner registers and before every Instance launch, it sets on that
+branch:
+
+- `memory.max` to the tightest `memory.max` among the branch's ancestors, minus a runner memory
+  reserve, or `max` when no ancestor is limited. An operator cap on a host slice or a Kubernetes
+  pod limit therefore applies to sandboxes first: their memory OOM stays inside the branch and
+  never selects the runner. The reserve is 512 MiB; the optional
+  `SECONDBOX_GVISOR_RUNNER_MEMORY_RESERVE_BYTES` overrides it. Readiness and launch fail when
+  the reserve does not fit under the ancestor limit.
+- `memory.swap.max` to 0.
+- `cpu.weight` to 10, below the runner's default 100, so the runner keeps CPU under contention.
+  Weights apply only between competing siblings; sandboxes still use all idle CPU.
+
+A changed host or pod limit applies from the next Sandbox start or runner restart. Do not edit
+these branch files by hand; the runner rewrites them.
+
+Each Instance has a runner-owned cgroup with a `runsc` child that runsc creates from the bundle
+resources and removes on exit. The child has `memory.max` equal to the Profile memory,
+`memory.swap.max` 0, and `memory.oom.group` 1. gVisor has no guest OOM killer, so a guest
+that exceeds its Profile memory ends the whole sandbox. A group kill prevents a partial kill of
+one sandbox process, which left a sandbox that reported ready but could not run commands.
+
+When the control plane has accepted readiness, the runner snapshots the `oom_kill` counter in
+the Instance cgroup's `memory.events`. This counter also counts kills in the removed `runsc`
+child and kills forced by the branch limit. After an unrequested exit, an increased counter is
+the only evidence classified as `resource_exhaustion`. A missing, malformed, or regressed
+counter is reported as `internal_failure`.
 
 When Docker shares the host, its firewall sets the forward hook to a drop policy. The runner
 inserts one admission rule into Docker's designated `DOCKER-USER` extension chain accepting only
@@ -148,6 +180,9 @@ export SECONDBOX_GVISOR_MAXIMUM_DISK_BYTES=34359738368
 export SECONDBOX_GVISOR_MAXIMUM_INSTANCES=4
 export SECONDBOX_GVISOR_MAXIMUM_OPERATIONS=32
 export SECONDBOX_GVISOR_WORKSPACE_TEMPLATE_CAPACITY_BYTES=8589934592
+# Optional: memory kept free for the runner below the tightest ancestor
+# memory limit of the sandbox branch (code-owned default 536870912).
+# export SECONDBOX_GVISOR_RUNNER_MEMORY_RESERVE_BYTES=536870912
 # Client-selected execution images: the same generic names the Firecracker
 # Runner uses. The cache must be on a reflink-capable filesystem and disjoint
 # from the runtime directory; the fetcher owns it.
@@ -468,8 +503,9 @@ remains operator-authored and unqualified.
 - Dedicate a tainted node pool: one runner pod per node, tolerating the pool taint, with a
   node-local reflink-capable volume for the WorkspaceStore.
 - Set the pod's resource requests and limits equal to the node's declared sandbox budget plus
-  runner overhead. Per-sandbox cgroups nest inside the pod's slice, so the pod budget caps the
-  sum of all sandboxes.
+  the runner memory reserve. Per-sandbox cgroups nest inside the pod's slice, and the runner
+  limits its sandbox branch to the pod memory limit minus the reserve (see Memory containment),
+  so a sandbox memory overrun ends that sandbox and never selects the runner.
 - Provide the per-runner identity (mTLS keypair, CA, and runner credential) as a Secret; the
   flat root and materialization manifest arrive on the node through the operator's reviewed
   artifact flow.

@@ -43,7 +43,10 @@ type Config struct {
 	StorageRecoveryPercent int
 	StorageWarningPercent  int
 	StorageDenyPercent     int
-	WorkspaceStore         workspacestore.WorkspaceStore
+	// RunnerMemoryReserveBytes is kept free for the runner below the
+	// tightest ancestor memory limit of the sandbox branch.
+	RunnerMemoryReserveBytes uint64
+	WorkspaceStore           workspacestore.WorkspaceStore
 	// Client-selected images arrive through the host-private image fetcher
 	// into this cache; the backend only verifies and reflinks them.
 	ExecutionImageCacheRoot     string
@@ -176,6 +179,9 @@ func validateConfig(config Config) (validatedConfig, error) {
 	if config.MaximumVCPUs == 0 || config.MaximumMemoryBytes == 0 || config.MaximumDiskBytes == 0 ||
 		config.MaximumInstances == 0 || config.MaximumOperations == 0 {
 		return validatedConfig{}, fmt.Errorf("SecondBox gVisor capacity bounds must be positive")
+	}
+	if config.RunnerMemoryReserveBytes == 0 {
+		return validatedConfig{}, fmt.Errorf("SecondBox gVisor runner memory reserve must be positive")
 	}
 	if config.StorageAdmissionMode != "" && config.StorageAdmissionMode != "logical" && config.StorageAdmissionMode != "physical" {
 		return validatedConfig{}, fmt.Errorf("SecondBox gVisor storage admission mode must be logical or physical")

@@ -49,6 +49,9 @@ type GVisorComposition struct {
 	StorageDenyPercent     int
 	NetworkProfile         uint32
 	NetworkPolicy          networkpolicy.RunnerConfig
+	// RunnerMemoryReserveBytes defaults to
+	// DefaultGVisorRunnerMemoryReserveBytes.
+	RunnerMemoryReserveBytes uint64
 	// The same generic execution image settings the Firecracker Runner uses.
 	ExecutionImageCacheRoot        string
 	ExecutionImageVerificationRoot string
@@ -137,6 +140,12 @@ func LoadFromEnvironment(healthcheck bool) (Composition, error) {
 	return loadPlatformBackendComposition(composition, connector)
 }
 
+// DefaultGVisorRunnerMemoryReserveBytes is the code-owned runner memory
+// reserve below the sandbox branch's tightest ancestor memory limit; the
+// optional SECONDBOX_GVISOR_RUNNER_MEMORY_RESERVE_BYTES overrides it. The
+// runner measured about 66 MiB resident on staging.
+const DefaultGVisorRunnerMemoryReserveBytes uint64 = 512 << 20
+
 func loadGVisorComposition() (GVisorComposition, int64, error) {
 	storageMode := strings.TrimSpace(os.Getenv("SECONDBOX_RUNNER_STORAGE_ADMISSION_MODE"))
 	if storageMode == "" {
@@ -217,6 +226,12 @@ func loadGVisorComposition() (GVisorComposition, int64, error) {
 	if err != nil {
 		return GVisorComposition{}, 0, err
 	}
+	runnerMemoryReserve := DefaultGVisorRunnerMemoryReserveBytes
+	if raw := strings.TrimSpace(os.Getenv("SECONDBOX_GVISOR_RUNNER_MEMORY_RESERVE_BYTES")); raw != "" {
+		if runnerMemoryReserve, err = readUint("SECONDBOX_GVISOR_RUNNER_MEMORY_RESERVE_BYTES", 63); err != nil {
+			return GVisorComposition{}, 0, err
+		}
+	}
 	networkPolicyConfig, err := networkpolicy.LoadRunnerConfigFromEnvironment()
 	if err != nil {
 		return GVisorComposition{}, 0, err
@@ -244,6 +259,7 @@ func loadGVisorComposition() (GVisorComposition, int64, error) {
 		MaximumInstances: uint32(instances), MaximumOperations: uint32(operations),
 		StorageAdmissionMode: storageMode, StorageRecoveryPercent: recovery, StorageWarningPercent: warning, StorageDenyPercent: deny,
 		NetworkProfile: uint32(networkProfile), NetworkPolicy: networkPolicyConfig,
+		RunnerMemoryReserveBytes:       runnerMemoryReserve,
 		ExecutionImageCacheRoot:        values["SECONDBOX_RUNNER_EXECUTION_IMAGE_CACHE_ROOT"],
 		ExecutionImageVerificationRoot: values["SECONDBOX_RUNNER_EXECUTION_IMAGE_VERIFICATION_ROOT"],
 		ExecutionImageFetcherSocket:    values["SECONDBOX_RUNNER_IMAGE_FETCHER_SOCKET"],

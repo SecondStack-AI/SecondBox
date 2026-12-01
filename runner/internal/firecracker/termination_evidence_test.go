@@ -66,15 +66,15 @@ func TestParseOOMKillCounterRequiresExactKernelKey(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got, err := parseOOMKillCounter([]byte(test.input))
+			got, err := ParseOOMKillCounter([]byte(test.input))
 			if test.wantErr {
 				if err == nil {
-					t.Fatalf("parseOOMKillCounter() = %d, want error", got)
+					t.Fatalf("ParseOOMKillCounter() = %d, want error", got)
 				}
 				return
 			}
 			if err != nil || got != test.want {
-				t.Fatalf("parseOOMKillCounter() = %d, %v; want %d", got, err, test.want)
+				t.Fatalf("ParseOOMKillCounter() = %d, %v; want %d", got, err, test.want)
 			}
 		})
 	}

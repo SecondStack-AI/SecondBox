@@ -45,7 +45,10 @@ type terminationEvidence struct {
 
 var readTerminationEvidenceFile = os.ReadFile
 
-func parseOOMKillCounter(data []byte) (uint64, error) {
+// ParseOOMKillCounter reads the exact oom_kill counter from cgroup v2
+// memory.events or cgroup v1 memory.oom_control content; the gVisor backend
+// shares it.
+func ParseOOMKillCounter(data []byte) (uint64, error) {
 	var (
 		value uint64
 		found bool
@@ -153,7 +156,7 @@ func (m *Manager) readOOMKillCounter(instanceID string) (uint64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("read Firecracker cgroup OOM evidence %q: %w", path, err)
 	}
-	return parseOOMKillCounter(data)
+	return ParseOOMKillCounter(data)
 }
 
 // MarkAssignmentReady establishes the post-ready evidence baseline only after

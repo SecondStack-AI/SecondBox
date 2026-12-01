@@ -27,6 +27,7 @@ func TestValidateConfigNetworkCapacity(t *testing.T) {
 		ExecutionImageCacheRoot: root + "/images", ExecutionImageVerificationRoot: root + "/records",
 		ExecutionImageFetcherSocket: root + "/fetcher.sock", WorkspaceStore: &workspacestore.Store{},
 		MaximumVCPUs: 1, MaximumMemoryBytes: 1 << 30, MaximumDiskBytes: 1 << 30, MaximumOperations: 1,
+		RunnerMemoryReserveBytes: 512 << 20,
 		NetworkPolicy: networkpolicy.RunnerConfig{
 			DNSUpstream:    netip.MustParseAddrPort("127.0.0.1:53"),
 			CompileOptions: networkpolicy.CompileOptions{MaximumPins: 8, MaximumTTL: time.Minute},
