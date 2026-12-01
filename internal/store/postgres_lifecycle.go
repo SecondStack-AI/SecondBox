@@ -127,16 +127,6 @@ func (store *PostgresControlPlaneStore) SetSandboxDesiredState(
 	var queuePool string
 	queuedStart := kind == "start" && input.CapacityWaitNotAfter != nil &&
 		locked.Workspace.State == "ready" && locked.CurrentInstanceID == "" && desired == "stopped"
-	if kind == "start" {
-		if err := tx.QueryRow(ctx, `SELECT spec_json->>'pool' FROM secondbox.profile_revisions WHERE id=$1`, locked.ProfileRevisionID).Scan(&queuePool); err != nil {
-			return contracts.Operation{}, err
-		}
-		if !queuedStart {
-			if err := requireEmptyWorkspaceCapacityQueue(ctx, tx, queuePool); err != nil {
-				return contracts.Operation{}, err
-			}
-		}
-	}
 	finishUnhomedCreate := (kind == "stop" || kind == "delete") && locked.Workspace.HomeRunnerID == "" &&
 		((locked.Workspace.State == "creating" && (locked.Workspace.Mutation.Kind == "create" || locked.Workspace.Mutation.Kind == "clone") && locked.Workspace.Mutation.State == "queued") ||
 			(locked.Workspace.State == "failed" && locked.Workspace.Mutation.State == ""))
@@ -207,6 +197,14 @@ func (store *PostgresControlPlaneStore) SetSandboxDesiredState(
 			}
 		} else if previousKey == "" && required {
 			return contracts.Operation{}, &ports.InvalidFieldError{Field: "resourceAccount", Reason: "requires stopping and releasing the unattributed Instance before starting"}
+		}
+		if err := tx.QueryRow(ctx, `SELECT spec_json->>'pool' FROM secondbox.profile_revisions WHERE id=$1`, locked.ProfileRevisionID).Scan(&queuePool); err != nil {
+			return contracts.Operation{}, err
+		}
+		if !queuedStart {
+			if err := requireEmptyWorkspaceCapacityQueue(ctx, tx, queuePool); err != nil {
+				return contracts.Operation{}, err
+			}
 		}
 		if input.Operation.RequestMetadata["executionImageReference"] == "" {
 			var reference, digest string

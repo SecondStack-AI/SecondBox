@@ -33,6 +33,8 @@ A resource account refusal returns HTTP 429 with code
 `resource_account_quota_exceeded`, `retryable: false` and a
 `resourceAccountQuota` object containing `accountKey`, `axis`, `used`,
 `requested` and `limit`. Control-plane audit records include these values.
+Immediate creates and starts check resource account limits before checking for
+earlier FIFO requests in the RunnerPool.
 `GET /v1/resource-accounts/{key}/usage` requires `sandbox:read` and returns
 a timestamped total and its contributing Sandbox IDs, states and sizes.
 An unknown account returns an empty observation. `GET /v1/subject-usage` reports

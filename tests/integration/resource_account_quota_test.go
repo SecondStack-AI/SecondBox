@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SecondStack-AI/SecondBox/internal/ports"
 	"github.com/SecondStack-AI/SecondBox/internal/service"
@@ -125,6 +126,64 @@ func TestResourceAccountCreateRaceAndReplay(t *testing.T) {
 	account.Limits.MaxActiveInstances = 2
 	if _, _, err := control.CreateSandbox(ctx, principal, refused.key, req); err != nil {
 		t.Fatalf("refresh after refusal: %v", err)
+	}
+}
+
+func TestImmediateWorkspaceAdmissionChecksResourceAccountBeforeFIFO(t *testing.T) {
+	fixture := newTeardownFixture(t)
+	ctx := t.Context()
+	sandboxID, stopped := createStoppedFixtureSandbox(t, fixture, "quota-before-fifo")
+	setFixtureProfileInitialState(t, fixture, "running")
+	deadline := time.Now().Add(time.Minute)
+	queued, _, err := fixture.controlPlane.CreateSandboxOperation(ctx, fixture.principal, "unrelated-queued-create", contracts.CreateSandboxRequest{
+		Profile: fixture.profileName, Image: testExecutionImage(), Metadata: map[string]string{},
+		CapacityWaitMilliseconds: 60_000, CapacityWaitNotAfter: &deadline,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting, err := fixture.controlPlane.GetOperation(ctx, fixture.principal, queued.ID)
+	if err != nil || waiting.WorkspaceCapacityQueue == nil {
+		t.Fatalf("expected a queued create: %+v %v", waiting, err)
+	}
+
+	account := contracts.ResourceAccount{Key: "human:immediate", Limits: contracts.ResourceAccountLimits{
+		MaxActiveInstances: 1, MaxVCPUCount: contracts.Unlimited, MaxMemoryBytes: 0,
+	}}
+	create := contracts.CreateSandboxRequest{Profile: fixture.profileName, Metadata: map[string]string{}, ResourceAccount: &account}
+	start := contracts.StartSandboxRequest{ResourceAccount: &account}
+	for _, target := range []struct {
+		name, path, revision string
+		body                 any
+	}{
+		{"create", "/v1/sandboxes", "", create},
+		{"start", "/v1/sandboxes/" + sandboxID + ":start", fmt.Sprint(stopped.Revision), start},
+	} {
+		t.Run(target.name, func(t *testing.T) {
+			response := lifecycleHTTPRequest(t, fixture.server, fixture.credential, http.MethodPost, target.path, "zero-memory-"+target.name, target.revision, "", target.body)
+			var refused contracts.Problem
+			decodeResponseJSON(t, response, &refused)
+			if response.StatusCode != http.StatusTooManyRequests || refused.Code != "resource_account_quota_exceeded" || refused.Retryable || refused.ResourceAccountQuota == nil ||
+				*refused.ResourceAccountQuota != (contracts.ResourceAccountQuotaRefusal{AccountKey: account.Key, Axis: "maxMemoryBytes", Requested: stopped.Resources.MemoryBytes, Limit: 0}) {
+				t.Fatalf("expected a zero-memory quota refusal, got HTTP %d: %+v", response.StatusCode, refused)
+			}
+		})
+	}
+
+	account.Limits.MaxMemoryBytes = contracts.Unlimited
+	if _, _, err := fixture.controlPlane.CreateSandboxOperation(ctx, fixture.principal, "create-fits", create); !errors.Is(err, ports.ErrHomeRunnerUnavailable) {
+		t.Errorf("immediate create should yield to the earlier queued create: %v", err)
+	}
+	if _, _, err := fixture.controlPlane.StartSandboxOperation(ctx, fixture.principal, sandboxID, "start-fits", stopped.Revision, start); !errors.Is(err, ports.ErrHomeRunnerUnavailable) {
+		t.Errorf("immediate start should yield to the earlier queued create: %v", err)
+	}
+
+	pending, err := fixture.controlPlane.GetSandbox(ctx, fixture.principal, queued.SandboxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.controlPlane.StopSandbox(ctx, fixture.principal, queued.SandboxID, "clear-quota-before-fifo", pending.Revision); err != nil {
+		t.Fatal(err)
 	}
 }
 

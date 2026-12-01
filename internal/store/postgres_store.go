@@ -406,15 +406,15 @@ func (store *PostgresControlPlaneStore) CreateSandbox(
 	runningCreate := profile.CurrentRevision.Spec.Lifecycle.InitialState == contracts.SandboxDesiredStateRunning
 	queuedCreate := runningCreate && input.CapacityWaitNotAfter != nil
 	pool := profile.CurrentRevision.Spec.Pool
-	if runningCreate && !queuedCreate {
-		if err := requireEmptyWorkspaceCapacityQueue(ctx, tx, pool); err != nil {
-			return contracts.Sandbox{}, contracts.Operation{}, false, err
-		}
-	}
 	resourceAccountKey := ""
 	if runningCreate {
 		if err := admitResourceAccount(ctx, tx, input.Principal, profile.CurrentRevision.Spec.RequireResourceAccount, input.ResourceAccount, resolvedResources); err != nil && !(queuedCreate && workspaceAccountContention(err)) {
 			return contracts.Sandbox{}, contracts.Operation{}, false, err
+		}
+		if !queuedCreate {
+			if err := requireEmptyWorkspaceCapacityQueue(ctx, tx, pool); err != nil {
+				return contracts.Sandbox{}, contracts.Operation{}, false, err
+			}
 		}
 		resourceAccountKey = input.ResourceAccount.AccountKey()
 	}
